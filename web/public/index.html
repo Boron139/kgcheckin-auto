@@ -2439,9 +2439,6 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
         <div class="admCoinBtns" style="margin-top:8px">
           <button class="admCoinBtn" id="stdCoinToggle" type="button">开启普通版刷金币</button>
           <button class="admCoinBtn" id="stdCoinRun" type="button">立即执行一次</button>
-          <label style="display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--muted)">开始时间
-            <select id="stdCoinHourSelect" style="padding:5px 8px;border-radius:8px;border:1px solid var(--line,#d7e6f5);background:#fff;font-size:12px"></select>
-          </label>
         </div>
       <p class="admAcctNote">补签立即生效；账号之后仍会按原签到时间自动领取。</p>
     </div>
@@ -4192,7 +4189,7 @@ function renderStdCoin(a) {
     prog.textContent = parts.join(' · ') + (c.lastMsg ? '｜' + c.lastMsg : '');
   } else {
     prog.textContent = on
-      ? `每天 ${Number(c && c.hourStart != null ? c.hourStart : 5)}:00 签到开始（此前不执行）· 未做完继续做 · 全部做完后整点检测新任务 · 23点后静默`
+      ? `开始时间跟随「每日签到时间」（当前 ${(c && c.startMin != null ? String(Math.floor(c.startMin/60)).padStart(2,'0')+':'+String(c.startMin%60).padStart(2,'0') : '00:00')} 起）· 未做完继续做 · 做完后整点检测新任务 · 23点后静默`
       : '酷狗普通版 App 金币：每日签到 + 宝箱 + 餐补 + 日常赚币任务（只赚金币、攒金币）';
   }
   prog.classList.toggle('admCoinErr', Boolean(c && c.loginExpired));
@@ -6133,30 +6130,6 @@ $('acctCoinModes').addEventListener('click', (e) => {
 $('acctCoinToggle').addEventListener('click', toggleAccountCoin);
 $('acctCoinRun').addEventListener('click', runAccountCoin);
 $('stdCoinToggle').addEventListener('click', toggleStdCoin);
-$('stdCoinHourSelect') && $('stdCoinHourSelect').addEventListener('change', async () => {
-  if (role !== 'admin' || !acctSheetUid || stdCoinBusy) return;
-  const sel = $('stdCoinHourSelect');
-  const hs = Number(sel.value);
-  const a = acctSheetAccount();
-  if (!a) return;
-  stdCoinBusy = true;
-  try {
-    const res = await api('/api/std-coin/config', {
-      method: 'POST',
-      body: JSON.stringify({ userid: String(a.userid), hourStart: hs }),
-    });
-    if (res.stdCoin) a.stdCoin = res.stdCoin;
-    a.stdCoinHourStart = hs;
-    await loadAccounts({ silent: true });
-    render();
-    toast('已设置每天 ' + hs + ':00 开始签到执行（此前不执行任务）');
-  } catch (e) {
-    toast('设置失败：' + (e.message || '网络错误'), true);
-  } finally {
-    stdCoinBusy = false;
-    renderAccountSheet();
-  }
-});
 $('stdCoinRun').addEventListener('click', runStdCoinOnce);
 $('userCoinRun').addEventListener('click', () => {
   const target = userCoinAccount();

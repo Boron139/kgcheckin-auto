@@ -120,42 +120,48 @@ export const STD_COIN_RECHECK_MS = 15 * 60 * 1000;
 const VERIFIED_TASK_IDS = [45, 1123, 2103, 1139, 1175, 9, 1160]
 const VERIFIED_TASKS = VERIFIED_TASK_IDS.map((id) => ({ id, lottery: false }))
 
-export const STD_COIN_DEFAULT_START_HOUR = 5
+export const STD_COIN_DEFAULT_START_MIN = 0 // 与仓库原生 DEFAULT_START = '00:00' 一致
 
-export function sanitizeHourStart(v) {
+export function sanitizeStartMin(v) {
   const n = Number(v)
-  if (!Number.isFinite(n)) return STD_COIN_DEFAULT_START_HOUR
+  if (!Number.isFinite(n)) return STD_COIN_DEFAULT_START_MIN
   const i = Math.floor(n)
-  return i >= 0 && i <= 22 ? i : STD_COIN_DEFAULT_START_HOUR
+  return i >= 0 && i <= 23 * 60 ? i : STD_COIN_DEFAULT_START_MIN
 }
 
-/** 计算下一整点检测时间：例如 6:42 完成 -> 7:00；若落在 23:00 后或次日 hourStart 前，则顺延至次日 hourStart 整点 */
-export function nextHourlyCheckAt(nowMs, hourStart = STD_COIN_DEFAULT_START_HOUR) {
-  const h = sanitizeHourStart(hourStart)
+function fmtMinOfDay(m) {
+  const x = Math.max(0, Math.floor(m))
+  return String(Math.floor(x / 60)).padStart(2, '0') + ':' + String(x % 60).padStart(2, '0')
+}
+
+/** 计算下一整点检测时间：例如 6:42 完成 -> 7:00；若落在 23:00 静默期或签到开始时间前，则顺延至下一个签到开始时刻 */
+export function nextHourlyCheckAt(nowMs, startMin = STD_COIN_DEFAULT_START_MIN) {
+  const sm = sanitizeStartMin(startMin)
   const shifted = Number(nowMs) + 8 * 3600 * 1000
   const bj = new Date(shifted)
-  // 下一个整点（若当前刚好是 xx:00:00.000，顺延到下一小时）
   const nextShifted = (Math.floor(shifted / 3600000) + 1) * 3600000
   const nb = new Date(nextShifted)
-  if (nb.getUTCHours() < h || nb.getUTCHours() >= 23) {
-    // 对齐到下一个满足 hourStart:00 的时间点（今天 hourStart 若已过则明天）
-    const todayStartShifted = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), h, 0, 0, 0)
-    let target = todayStartShifted
-    while (target <= Number(nowMs) + 8 * 3600 * 1000) target += 24 * 3600 * 1000
+  const nextMinOfDay = nb.getUTCHours() * 60 + nb.getUTCMinutes()
+  if (nextMinOfDay >= 23 * 60 || nextMinOfDay < sm) {
+    const todayMidnightShifted = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 0, 0, 0)
+    let target = todayMidnightShifted + sm * 60000
+    while (target <= shifted) target += 24 * 3600 * 1000
     return target - 8 * 3600 * 1000
   }
   return nextShifted - 8 * 3600 * 1000
 }
 
-/** 是否在允许执行的时间窗口内：北京时间 hourStart:00（含）至 23:00（不含） */
-export function stdCoinHourAllowed(nowMs = Date.now(), hourStart = STD_COIN_DEFAULT_START_HOUR) {
-  const h = new Date(Number(nowMs) + 8 * 3600 * 1000).getUTCHours()
-  return h >= sanitizeHourStart(hourStart) && h < 23
+/** 是否在允许执行的时间窗口内：今日签到开始时刻起（含）至北京时间 23:00（不含） */
+export function stdCoinWindowAllowed(nowMs = Date.now(), startMin = STD_COIN_DEFAULT_START_MIN) {
+  const sm = sanitizeStartMin(startMin)
+  const d = new Date(Number(nowMs) + 8 * 3600 * 1000)
+  const minNow = d.getUTCHours() * 60 + d.getUTCMinutes()
+  return minNow >= sm && minNow < 23 * 60
 }
 
-export function normalizeStdCoin(prev, today, hourStart = STD_COIN_DEFAULT_START_HOUR) {
+export function normalizeStdCoin(prev, today, startMin = STD_COIN_DEFAULT_START_MIN) {
   const raw = prev && typeof prev === 'object' ? prev : {}
-  const hs = sanitizeHourStart(raw.hourStart != null ? raw.hourStart : hourStart)
+  const sm = sanitizeStartMin(startMin != null ? startMin : raw.startMin)
   const sameDay = !raw.date || raw.date === today
   const c = raw.chest && typeof raw.chest === 'object' ? raw.chest : {}
   const m = raw.meals && typeof raw.meals === 'object' ? raw.meals : {}
@@ -167,7 +173,7 @@ export function normalizeStdCoin(prev, today, hourStart = STD_COIN_DEFAULT_START
   }
   return {
     date: today,
-    hourStart: hs,
+    startMin: sm,
     phase: raw.phase === 'done' ? 'done' : 'running',
     nextCheckAt: Number(raw.nextCheckAt) || 0,
     balance: sameDay && raw.balance != null ? Number(raw.balance) : null,
@@ -211,7 +217,7 @@ export function publicStdCoinState(s, enabled = false) {
   return {
     enabled: Boolean(enabled),
     date: st.date,
-    hourStart: st.hourStart,
+    startMin: st.startMin,
     phase: st.phase,
     nextCheckAt: st.nextCheckAt,
     balance: st.balance,
@@ -245,10 +251,10 @@ export function stdCoinRestWindow(nowMs = Date.now()) {
  *  - phase === 'running'（上批任务未执行完） -> 距上次推进满 3 分钟即可继续做完（不按整点触发新检测）；
  *  - phase === 'done'（已全部执行完） -> 必须到达 nextCheckAt（下一整点，或次日 hourStart 整点）才做整点检测。
  */
-export function stdCoinDue(acc, nowMs = Date.now()) {
+export function stdCoinDue(acc, nowMs = Date.now(), startMin = null) {
   const s = (acc && acc.stdCoin) || {}
-  const hourStart = sanitizeHourStart(acc && acc.stdCoinHourStart != null ? acc.stdCoinHourStart : s.hourStart)
-  if (!stdCoinHourAllowed(nowMs, hourStart)) return false
+  const sm = sanitizeStartMin(startMin != null ? startMin : s.startMin)
+  if (!stdCoinWindowAllowed(nowMs, sm)) return false
   if (Number(s.earnPauseUntil || 0) > nowMs) return false
   const todayCn = new Date(Number(nowMs) + 8 * 3600 * 1000).toISOString().slice(0, 10)
   if (s.date !== todayCn) return true
@@ -371,17 +377,18 @@ export async function runStdCoinStep({
   fetchImpl = null,
   maxCalls = 30,
   source = 'auto',
-  hourStart = STD_COIN_DEFAULT_START_HOUR,
+  startMin = STD_COIN_DEFAULT_START_MIN,
   sleepImpl = null,
 }) {
-  const hs = sanitizeHourStart(hourStart)
-  const state = normalizeStdCoin(prev, today, hs)
-  state.hourStart = hs
-  if (!stdCoinHourAllowed(now, hs)) {
+  const sm = sanitizeStartMin(startMin)
+  const state = normalizeStdCoin(prev, today, sm)
+  state.startMin = sm
+  if (!stdCoinWindowAllowed(now, sm)) {
     const msg = stdCoinRestWindow(now)
-      ? `23:00–24:00 静默保护时段：不执行新任务，明日 ${hs}:00 签到开始后恢复`
-      : `未到每日签到开始时间（每天 ${hs}:00 开始执行），在此之前不执行任何任务`
+      ? `23:00–24:00 静默保护时段：不执行新任务，明日签到时间（${fmtMinOfDay(sm)}）开始后恢复`
+      : `未到今日签到开始时间（${fmtMinOfDay(sm)}，跟随每日签到时间设置），暂不执行金币任务`
     state.lastMsg = msg
+    state.lastRunAt = now
     return { state, calls: 0, gained: 0, message: msg }
   }
 
@@ -394,7 +401,7 @@ export async function runStdCoinStep({
     fetchImpl,
     trackCalls: (n = 1) => { calls += Number(n) || 0 },
   }
-  let budget = Math.max(1, Math.min(28, Number(maxCalls) || 24))
+  let budget = Math.max(1, Math.min(32, Number(maxCalls) || 30))
   const notes = []
   const startEarned = Number(state.earnedToday || 0)
 
@@ -702,7 +709,7 @@ export async function runStdCoinStep({
     if (allFinished) {
       state.phase = 'done'
       state.lastDoneAt = now
-      state.nextCheckAt = nextHourlyCheckAt(now, hs)
+      state.nextCheckAt = nextHourlyCheckAt(now, sm)
     } else {
       state.phase = 'running'
       state.nextCheckAt = 0
@@ -735,7 +742,7 @@ export async function runStdCoinStep({
   }
   const balNote = state.lastBalDelta ? `，平台余额实增 ${state.lastBalDelta > 0 ? '+' : ''}${state.lastBalDelta}` : ''
   const briefNotes = notes.length > 3 ? [...notes.slice(0, 2), notes[notes.length - 1]] : notes
-  state.lastMsg = (briefNotes.length ? briefNotes.join('；') : '已完成本轮检查') + `｜每 15 分钟复检任务余量，有新额度自动续领`
+  state.lastMsg = briefNotes.length ? briefNotes.join('；') : '已完成本轮检查'
   state.lastRunAt = now
   return { state, calls, gained: Math.max(0, state.earnedToday - startEarned), message: state.lastMsg }
 }

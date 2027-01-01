@@ -422,7 +422,8 @@ test('23:00–24:00 静默保护：不执行任何新任务，次日 0 点后自
   // 次日 00:05 北京 = UTC 前一日 16:05：仍在签到开始时间(5点)之前，不执行
   const nowNext = Date.UTC(2027, 0, 1, 16, 5, 0)
   assert.equal(stdCoinRestWindow(nowNext), false)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 } }, nowNext), false)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 } }, nowNext), true) // 默认签到时间00:00，0点后已到签到时间
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 } }, nowNext, 300), false) // 若签到时间设为5:00，则00:05仍不执行
   // 次日 05:00 北京 = UTC 前一日 21:00：到签到开始时间恢复执行
   const now5am = Date.UTC(2027, 0, 1, 21, 0, 0)
   assert.equal(stdCoinDue({ stdCoin: { lastRunAt: nowNext, phase: 'done', nextCheckAt: now5am } }, now5am), true)
@@ -432,40 +433,40 @@ test('整点调度规则复刻：5点签到前不跑；6点没做完继续做完
   const H = 5
   // 4:59 北京 = UTC 前一日 20:59，不执行任何任务
   const t459 = Date.UTC(2027, 0, 1, 20, 59, 0)
-  assert.equal(stdCoinDue({ stdCoinHourStart: H, stdCoin: { lastRunAt: 0 } }, t459), false)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: 0 } }, t459, 300), false)
   const urls459 = []
-  const r459 = await runStdCoinStep({ prev: null, token: 't', userid: '1', today: '2027-01-02', now: t459, hourStart: H, fetchImpl: mockFetchFactory(urls459), sleepImpl: async () => {} })
+  const r459 = await runStdCoinStep({ prev: null, token: 't', userid: '1', today: '2027-01-02', now: t459, startMin: 300, fetchImpl: mockFetchFactory(urls459), sleepImpl: async () => {} })
   assert.equal(urls459.length, 0, '5点前不得发出任何上游请求')
-  assert.ok(r459.message.includes('5:00'))
+  assert.ok(r459.message.includes('05:00'))
 
   // 5:00 到签到开始时间，允许执行
   const t500 = Date.UTC(2027, 0, 1, 21, 0, 0)
-  assert.equal(stdCoinDue({ stdCoinHourStart: H, stdCoin: { lastRunAt: t459 } }, t500), true)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: t459 } }, t500, 300), true)
 
   // 模拟 6:00 时上批尚未执行完（phase='running'）：继续推进未完成批次，而非只做整点新检测
   const t600 = Date.UTC(2027, 0, 1, 22, 0, 0)
-  assert.equal(stdCoinDue({ stdCoinHourStart: H, stdCoin: { date: '2027-01-02', phase: 'running', lastRunAt: t600 - 4 * 60000 } }, t600), true)
+  assert.equal(stdCoinDue({ stdCoin: { date: '2027-01-02', phase: 'running', lastRunAt: t600 - 4 * 60000 } }, t600, 300), true)
 
   // 模拟 6:42 本批全部执行完成 -> phase='done'，nextCheckAt 精确落在 7:00:00
   const t642 = Date.UTC(2027, 0, 1, 22, 42, 0)
   const r642 = await runStdCoinStep({
     prev: { date: '2027-01-02', phase: 'running', signonTried: true },
-    token: 't', userid: '1', today: '2027-01-02', now: t642, hourStart: H, maxCalls: 30,
+    token: 't', userid: '1', today: '2027-01-02', now: t642, startMin: 300, maxCalls: 30,
     fetchImpl: mockFetchFactory([], { signed: true, meals: [], plat: { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 } } }),
     sleepImpl: async () => {},
   })
   assert.equal(r642.state.phase, 'done')
   const t700 = Date.UTC(2027, 0, 1, 23, 0, 0) // 7:00 北京
   assert.equal(r642.state.nextCheckAt, t700, '6:42 完成后必须等 7:00 整点')
-  assert.equal(stdCoinDue({ stdCoinHourStart: H, stdCoin: r642.state }, t700 - 60000), false, '6:59 不能提前检测')
-  assert.equal(stdCoinDue({ stdCoinHourStart: H, stdCoin: r642.state }, t700), true, '7:00 整点触发检测')
+  assert.equal(stdCoinDue({ stdCoin: r642.state }, t700 - 60000, 300), false, '6:59 不能提前检测')
+  assert.equal(stdCoinDue({ stdCoin: r642.state }, t700, 300), true, '7:00 整点触发检测')
 })
 
 test('跨 23 点顺延：22:30 完成本批 -> 下一检测点顺延到次日 5:00（跳过 23:00 静默）', async () => {
   const t2230 = Date.UTC(2027, 0, 1, 14, 30, 0) // 22:30 北京
   const r = await runStdCoinStep({
     prev: { signonTried: true },
-    token: 't', userid: '1', today: '2027-01-02', now: t2230, hourStart: 5, maxCalls: 30,
+    token: 't', userid: '1', today: '2027-01-02', now: t2230, startMin: 300, maxCalls: 30,
     fetchImpl: mockFetchFactory([], { signed: true, meals: [], plat: { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 } } }),
     sleepImpl: async () => {},
   })
