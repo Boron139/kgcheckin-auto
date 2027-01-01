@@ -4151,25 +4151,32 @@ function renderStdCoin(a) {
   $('stdCoinBalance').textContent = bal === null ? '—' : bal.toLocaleString('zh-CN') + ' 金币';
   $('stdCoinGain').textContent = c && c.earnedToday > 0 ? `今日 +${Number(c.earnedToday).toLocaleString('zh-CN')}` : '';
 
+  const chestN = c ? (c.chestCount != null ? Number(c.chestCount) : Number(c.chest && c.chest.count || 0)) : 0;
+  const mealN = c ? (c.mealCount != null ? Number(c.mealCount) : (c.meals && Array.isArray(c.meals.ids) ? c.meals.ids.length : 0)) : 0;
+  const mealMaxN = (c && c.mealMax) || 4;
+  const rounds = c ? (Array.isArray(c.rounds) && c.rounds.length ? c.rounds : (Array.isArray(c.roundLog) ? c.roundLog.slice(-8).reverse() : [])) : [];
+
   const prog = $('stdCoinProgress');
-  if (c && (c.lastMsg || c.chestCount || c.mealCount || c.signonTried)) {
+  if (c && (c.lastMsg || chestN || mealN || c.signonTried)) {
     const parts = [];
     parts.push(c.signonTried ? '签到已领' : '签到待领');
-    parts.push(`宝箱 ${c.chestCount || 0} 次`);
-    parts.push(`餐补 ${c.mealCount || 0}/${c.mealMax || 4} 餐`);
+    parts.push(`宝箱 ${chestN} 次`);
+    parts.push(`餐补 ${mealN}/${mealMaxN} 餐`);
+    if (c.phase === 'done') parts.push('今日已满');
     if (c.loginExpired) parts.push('登录已过期，需重新扫码');
     prog.textContent = parts.join(' · ') + (c.lastMsg ? '｜' + c.lastMsg : '');
   } else {
     prog.textContent = on
-      ? `开始时间跟随「每日签到时间」（当前 ${(c && c.startMin != null ? String(Math.floor(c.startMin/60)).padStart(2,'0')+':'+String(c.startMin%60).padStart(2,'0') : '00:00')} 起）· 未做完继续做 · 做完后整点检测新任务 · 23:10后静默`
+      ? `开始时间跟随「每日签到时间」（当前 ${(c && c.startMin != null ? String(Math.floor(c.startMin/60)).padStart(2,'0')+':'+String(c.startMin%60).padStart(2,'0') : '00:00')} 起）· 到点自动执行 · 今日做满后睡到明日签到时间 · 23:10后静默`
       : '酷狗普通版 App 金币：每日签到 + 宝箱 + 餐补 + 日常赚币任务（只赚金币、攒金币）';
   }
   prog.classList.toggle('admCoinErr', Boolean(c && c.loginExpired));
-  $('stdCoinUpdated').textContent = c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt) : '';
+  const nextTxt = c && c.nextCheckAt && c.phase !== 'done' ? ' · 下次 ' + fmtBJT(c.nextCheckAt) : '';
+  $('stdCoinUpdated').textContent = c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt) + nextTxt : '';
 
   const logBox = $('stdCoinLog');
   if (logBox) {
-    const rows = (c && Array.isArray(c.rounds) && c.rounds.length) ? c.rounds.slice(0, 4) : [];
+    const rows = rounds.slice(0, 4);
     logBox.textContent = rows.map((r) => `${r.delta > 0 ? '+' + r.delta : '·'} ${r.label}`).join('  ｜  ');
   }
 
@@ -4224,7 +4231,10 @@ async function runStdCoinOnce() {
     const c = res.stdCoin || {};
     toast(`普通版已刷一步 · 今日 +${Number(c.earnedToday || 0)} 金币`);
   } catch (e) {
-    if (String(e.message) !== 'unauthorized') toast('执行失败：' + (e.message || '网络错误'), true);
+    if (String(e.message) !== 'unauthorized') {
+      if (e && e.body && e.body.busy) toast(e.message || '该账号正在刷币中，请稍候再试', true);
+      else toast('执行失败：' + (e.message || '网络错误'), true);
+    }
   } finally {
     stdCoinBusy = false;
     renderAccountSheet();

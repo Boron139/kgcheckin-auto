@@ -42,6 +42,7 @@ import { aggressiveCoinStep, emptyAggressiveState, AG_MAX_DOUBLE } from './coin-
 import {
   stdCoinEnabledFor,
   publicStdCoinState,
+  normalizeStdCoin,
   stdCoinDue,
   runStdCoinStep,
 } from './std-coin.js'
@@ -653,6 +654,7 @@ function stripAdminFields(account, env) {
   out.coin = publicCoinState(account.coin, out.coinMode)
   // 普通版刷金币为个人专属功能，不向访客下发开关与状态
   out.stdCoinEnabled = false
+  delete out.stdCoin
   return out
 }
 
@@ -2072,46 +2074,106 @@ function publicAnnouncement(a) {
 }
 
 const STD_COIN_BUDGET_DEFAULT = 30
+const STD_COIN_RUN_LOCK_LEASE_MS = 180 * 1000
+
+/** 普通版刷币账号级互斥锁（key 与全局 cron:lock / accounts:lock 完全独立，绝不互相阻塞） */
+async function acquireStdCoinRunLock(env, userid) {
+  const key = `stdcoin:run:${userid}`
+  if (hasD1(env)) {
+    try { return await d1AcquireLock(env, key, STD_COIN_RUN_LOCK_LEASE_MS, 0) } catch { return null }
+  }
+  try {
+    const cur = await env.STATE.get(key)
+    if (cur) {
+      const exp = Number(String(cur).split('|')[1]) || 0
+      if (exp > Date.now()) return null
+    }
+    const token = crypto.randomUUID()
+    const value = `${token}|${Date.now() + STD_COIN_RUN_LOCK_LEASE_MS}`
+    await env.STATE.put(key, value, { expirationTtl: Math.ceil(STD_COIN_RUN_LOCK_LEASE_MS / 1000) })
+    const back = await env.STATE.get(key)
+    if (back !== value) return null
+    return { value, kv: true, key }
+  } catch {
+    return null
+  }
+}
+
+async function releaseStdCoinRunLock(env, lock, userid) {
+  if (!lock) return
+  const key = `stdcoin:run:${userid}`
+  if (lock.kv || !hasD1(env)) {
+    try {
+      if ((await env.STATE.get(key)) === lock.value) await env.STATE.delete(key)
+    } catch {}
+    return
+  }
+  await d1ReleaseLock(env, key, lock).catch(() => {})
+}
 
 async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_DEFAULT, source = 'cron' } = {}) {
   const list = (state && state.accounts || []).filter((a) =>
     (!only || String(a.userid) === String(only)) && (only ? true : stdCoinEnabledFor(env, a))
   )
   list.sort((a, b) => (Number(a.stdCoin && a.stdCoin.lastRunAt) || 0) - (Number(b.stdCoin && b.stdCoin.lastRunAt) || 0))
-  const today = cnDate()
-  const now = Date.now()
   let processed = 0
   let calls = 0
   let gained = 0
+  let busyCount = 0
   let lastState = null
   for (const acc of list) {
     if (processed >= 1) break
-    if (!only && !stdCoinDue(acc, now, startMinutes(acc, today))) continue
-    const token = await openToken(env, acc.tokenEnc)
-    if (!token) {
-      const st = publicStdCoinState({ ...(acc.stdCoin || {}), lastMsg: '缺少登录凭证，请先重新扫码' }, true)
-      await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: st } }])
-      continue
+    // 自动调度严格按事件唤醒点 stdCoinDue 过滤；手动执行由管理员明确触发，不卡软到期时间
+    if (!only && !stdCoinDue(acc, Date.now(), startMinutes(acc, cnDate()))) continue
+
+    const lock = await acquireStdCoinRunLock(env, String(acc.userid))
+    if (!lock) {
+      busyCount += 1
+      continue // 同一账号另一批正在跑，本次直接让路（持锁批次会写回最新进度）
     }
-    const r = await runStdCoinStep({
-      prev: acc.stdCoin,
-      token,
-      userid: String(acc.userid),
-      today,
-      now: Date.now(),
-      maxCalls: Math.max(4, budget),
-      source,
-      startMin: startMinutes(acc, today),
-    })
-    lastState = r.state
-    const used = Number(r.calls) || 0
-    calls += used
-    gained += Number(r.gained) || 0
-    await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: r.state } }])
-    processed += 1
-    if (only) break
+    try {
+      // 拿到锁后重新读取最新账号快照，避免用锁前旧快照覆盖另一批刚写入的进度
+      const fresh = await readState(env)
+      const curAcc = fresh.accounts.find((x) => String(x.userid) === String(acc.userid)) || acc
+      if (!only && !stdCoinEnabledFor(env, curAcc)) continue
+
+      const today = cnDate()
+      const sm = startMinutes(curAcc, today)
+      const token = await openToken(env, curAcc.tokenEnc)
+      if (!token) {
+        // 写回完整 normalize 状态，绝不能把精简 publicStdCoinState 写进库导致进度清空
+        const st = normalizeStdCoin(curAcc.stdCoin, today, sm)
+        st.lastMsg = '缺少登录凭证，请先重新扫码'
+        st.lastRunAt = Date.now()
+        st.phase = 'running'
+        st.nextCheckAt = Date.now() + 15 * 60 * 1000
+        await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: st } }])
+        processed += 1
+        lastState = st
+        if (only) break
+        continue
+      }
+      const r = await runStdCoinStep({
+        prev: curAcc.stdCoin,
+        token,
+        userid: String(acc.userid),
+        today,
+        now: Date.now(),
+        maxCalls: Math.max(4, budget),
+        source,
+        startMin: sm,
+      })
+      lastState = r.state
+      calls += Number(r.calls) || 0
+      gained += Number(r.gained) || 0
+      await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: r.state } }])
+      processed += 1
+      if (only) break
+    } finally {
+      await releaseStdCoinRunLock(env, lock, String(acc.userid))
+    }
   }
-  return { processed, calls, gained, state: lastState }
+  return { processed, calls, gained, busy: busyCount > 0, busyCount, state: lastState }
 }
 
 export default {
@@ -2238,14 +2300,12 @@ export default {
             text: `金币任务出错：${(e && e.message) || e}`,
           }).catch(() => {})
         }
-        // 普通版刷金币（新增模块，仅赚金币）：每 5 分钟边界检查一次，
+        // 普通版刷金币（新增模块，仅赚金币）：事件驱动精确唤醒。
+        // 每分钟 Cron 只做本地内存 stdCoinDue 判断（0 上游请求、不到点不拿锁不写库），
         // 给 VIP 与概念版金币让路后子请求预算充足才推进，单跳最多 1 个到点账号。
         try {
-          const minuteNow = Number.isFinite(Number(event && event.scheduledTime))
-            ? new Date(Number(event.scheduledTime)).getUTCMinutes()
-            : bjMinutes() % 60
-          if (state && !failure && minuteNow % 5 === 0) {
-            const nowMs = Date.now()
+          const nowMs = Date.now()
+          if (state && !failure) {
             const dueList = state.accounts.filter((a) => stdCoinEnabledFor(env, a) && stdCoinDue(a, nowMs, startMinutes(a, today)))
             const remain = 46 - vipCalls - coinCalls - 4
             if (dueList.length && remain >= 6) {
@@ -3209,7 +3269,7 @@ export default {
         if (enabled && body.runNow) {
           try {
             const fresh = await readState(env)
-            tick = await runStdCoinTick(env, fresh, { only: userid, budget: STD_COIN_BUDGET_DEFAULT, source: 'manual' })
+            tick = await runStdCoinTick(env, fresh, { only: userid, budget: 24, source: 'manual' })
           } catch (e) {
             tick = { error: (e && e.message) || '执行失败' }
           }
@@ -3242,7 +3302,10 @@ export default {
         if (!stdCoinEnabledFor(env, acc)) {
           return bad('请先开启该账号的普通版刷金币', 400)
         }
-        const t = await runStdCoinTick(env, state, { only: userid, budget: STD_COIN_BUDGET_DEFAULT, source: 'manual' })
+        const t = await runStdCoinTick(env, state, { only: userid, budget: 24, source: 'manual' })
+        if (t.busy && t.processed === 0) {
+          return json({ ok: false, busy: true, error: '该账号正在执行刷币任务，请稍候再试', userid }, 409)
+        }
         const fresh = await readState(env)
         const nowAcc = fresh.accounts.find((a) => String(a.userid) === userid) || acc
         return json({
@@ -3574,12 +3637,18 @@ export default {
           const avatar = a.avatar || (p && p.avatar) || ''
           return avatar ? { ...a, avatar } : a
         }
-        let accounts = state.accounts.map(stripSecret).map(withAvatar).map((a) => ({
-          ...a,
-          coinEnabled: coinEnabledFor(env, a),
-          coinMode: coinModeFor(env, a),
-          stdCoinEnabled: stdCoinEnabledFor(env, a),
-        }))
+        let accounts = state.accounts.map(stripSecret).map(withAvatar).map((a) => {
+          const scEnabled = stdCoinEnabledFor(env, a)
+          return {
+            ...a,
+            coinEnabled: coinEnabledFor(env, a),
+            coinMode: coinModeFor(env, a),
+            stdCoinEnabled: scEnabled,
+            // 管理员与普通展示统一用精简投影（chestCount/mealCount/rounds 与前端卡片字段一致）；
+            // 访客随后经 stripAdminFields 把 stdCoinEnabled 置 false 且删除 stdCoin，不泄露
+            stdCoin: publicStdCoinState(a.stdCoin, scEnabled),
+          }
+        })
         if (me.role !== 'admin') {
           const mine = new Set(me.session.userids)
           accounts = accounts.filter((a) => mine.has(String(a.userid))).map((a) => stripAdminFields(a, env))

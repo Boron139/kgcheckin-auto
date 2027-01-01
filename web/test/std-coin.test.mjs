@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import worker, { __test } from '../src/index.js'
 import { MockD1 } from './mock-d1.mjs'
-import { normalizeStdCoin, publicStdCoinState, stdCoinDue, runStdCoinStep, nextHourlyCheckAt, stdCoinWindowAllowed, STD_COIN_CHEST_TASKID, STD_COIN_MEAL_TASKID, STD_COIN_RECHECK_MS, stdCoinRestWindow } from '../src/std-coin.js'
+import { normalizeStdCoin, publicStdCoinState, stdCoinDue, runStdCoinStep, computeNextRunAt, nextDayStartAt, stdCoinWindowAllowed, STD_COIN_CHEST_TASKID, STD_COIN_MEAL_TASKID, STD_COIN_RECHECK_MS, stdCoinRestWindow } from '../src/std-coin.js'
 
 class MemKV {
   constructor(init = {}) { this.map = new Map(Object.entries(init)) }
@@ -444,57 +444,365 @@ test('23:10–24:00 静默保护：23:00–23:09 允许检测，23:10 起零请�
   assert.equal(stdCoinDue({ stdCoin: { lastRunAt: nowNext, phase: 'done', nextCheckAt: now5am } }, now5am), true)
 })
 
-test('整点调度规则复刻：5点签到前不跑；6点没做完继续做完；6:42做完等7:00整点检测', async () => {
-  const H = 5
-  // 4:59 北京 = UTC 前一日 20:59，不执行任何任务
-  const t459 = Date.UTC(2027, 0, 1, 20, 59, 0)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: 0 } }, t459, 300), false)
-  const urls459 = []
-  const r459 = await runStdCoinStep({ prev: null, token: 't', userid: '1', today: '2027-01-02', now: t459, startMin: 300, fetchImpl: mockFetchFactory(urls459), sleepImpl: async () => {} })
-  assert.equal(urls459.length, 0, '5点前不得发出任何上游请求')
-  assert.ok(r459.message.includes('05:00'))
+test('事件驱动替代整点：精确到事件时刻唤醒，今日全满睡到次日原生签到时间，非整点对齐', async () => {
+  // 宝箱冷却到 14:37:20（非整点）：nextCheckAt 必须精确等于该事件点
+  const base = Date.UTC(2027, 0, 1, 6, 37, 20) // 北京 14:37:20
+  const st = {
+    signonTried: true, phase: 'running',
+    chest: { count: 20, max: 50, nextAt: base + 37 * 60 * 1000 },
+    meals: { ids: [1, 2, 3, 4], exhausted: true },
+    taskRetryAt: { 45: base + 50 * 60 * 1000 },
+  }
+  const plat = { 45: { done: 10, max: 50 } }
+  const sched = computeNextRunAt(st, 5, base, plat, { platLoaded: true })
+  assert.equal(sched.allDoneToday, false)
+  assert.equal(sched.nextCheckAt, base + 37 * 60 * 1000, '宝箱冷却 15:14:20 到期就精确 15:14:20 唤醒，不等整点')
+  assert.equal(stdCoinDue({ stdCoin: { ...st, date: '2027-01-01', nextCheckAt: sched.nextCheckAt } }, sched.nextCheckAt - 1, 5), false)
+  assert.equal(stdCoinDue({ stdCoin: { ...st, date: '2027-01-01', nextCheckAt: sched.nextCheckAt } }, sched.nextCheckAt, 5), true)
 
-  // 5:00 到签到开始时间，允许执行
-  const t500 = Date.UTC(2027, 0, 1, 21, 0, 0)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: t459 } }, t500, 300), true)
+  // 今日全部做满 -> 睡到次日签到时间 00:05，中间不按整点醒来空跑
+  const tEvening = Date.UTC(2027, 0, 1, 14, 5, 0) // 北京 22:05
+  const fullPlat = { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 }, 45: { done: 50, max: 50 }, 1123: { done: 1, max: 1 }, 2103: { done: 1, max: 1 }, 1139: { done: 5, max: 5 }, 1175: { done: 1, max: 1 }, 9: { done: 2, max: 2 }, 1160: { done: 1, max: 1 } }
+  const fullSt = { signonTried: true, chest: { count: 50, max: 50 }, meals: { ids: [1, 2, 3, 4] }, taskRetryAt: {} }
+  const doneSched = computeNextRunAt(fullSt, 5, tEvening, fullPlat, { platLoaded: true })
+  assert.equal(doneSched.allDoneToday, true)
+  assert.equal(doneSched.nextCheckAt, Date.UTC(2027, 0, 1, 16, 5, 0), '22:05 做满直接睡到次日 00:05（原生签到时间），中间 0 空跑')
+  assert.equal(stdCoinDue({ stdCoin: { ...fullSt, date: '2027-01-01', phase: 'done', nextCheckAt: doneSched.nextCheckAt } }, doneSched.nextCheckAt - 60000, 5), false)
+  assert.equal(stdCoinDue({ stdCoin: { ...fullSt, date: '2027-01-01', phase: 'done', nextCheckAt: doneSched.nextCheckAt } }, doneSched.nextCheckAt, 5), true)
 
-  // 模拟 6:00 时上批尚未执行完（phase='running'）：继续推进未完成批次，而非只做整点新检测
-  const t600 = Date.UTC(2027, 0, 1, 22, 0, 0)
-  assert.equal(stdCoinDue({ stdCoin: { date: '2027-01-02', phase: 'running', lastRunAt: t600 - 4 * 60000 } }, t600, 300), true)
+  // 23:05 做满同样顺延到次日 00:05（跳过 23:10–24:00 静默）
+  const t2305 = Date.UTC(2027, 0, 1, 15, 5, 0)
+  const s2305 = computeNextRunAt({ ...fullSt }, 5, t2305, fullPlat, { platLoaded: true })
+  assert.equal(s2305.nextCheckAt, nextDayStartAt(5, t2305))
+  assert.equal(s2305.nextCheckAt, Date.UTC(2027, 0, 1, 16, 5, 0))
 
-  // 模拟 6:42 本批全部执行完成 -> phase='done'，nextCheckAt 精确落在 7:00:00
-  const t642 = Date.UTC(2027, 0, 1, 22, 42, 0)
-  const r642 = await runStdCoinStep({
-    prev: { date: '2027-01-02', phase: 'running', signonTried: true },
-    token: 't', userid: '1', today: '2027-01-02', now: t642, startMin: 300, maxCalls: 30,
-    fetchImpl: mockFetchFactory([], { signed: true, meals: [], plat: { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 } } }),
-    sleepImpl: async () => {},
-  })
-  assert.equal(r642.state.phase, 'done')
-  const t700 = Date.UTC(2027, 0, 1, 23, 0, 0) // 7:00 北京
-  assert.equal(r642.state.nextCheckAt, t700, '6:42 完成后必须等 7:00 整点')
-  assert.equal(stdCoinDue({ stdCoin: r642.state }, t700 - 60000, 300), false, '6:59 不能提前检测')
-  assert.equal(stdCoinDue({ stdCoin: r642.state }, t700, 300), true, '7:00 整点触发检测')
+  // 未拉到平台列表（platLoaded=false）时绝不误判全满睡到明天
+  const noPlatSched = computeNextRunAt({ ...fullSt }, 5, tEvening, {}, { platLoaded: false })
+  assert.equal(noPlatSched.allDoneToday, false)
+  assert.ok(noPlatSched.nextCheckAt < t2305)
 })
 
-test('跨 23 点规则：22:30 完成仍在 23:00 整点检测；23:05 完成则顺延到次日签到时间（跳过 23:10–24:00）', async () => {
-  const t2230 = Date.UTC(2027, 0, 1, 14, 30, 0) // 22:30 北京
+test('回归 Bug1：线上不传 sleepImpl 时使用真实 Date.now() 时钟与真实 setTimeout 等待（不再虚拟拨快）', async () => {
+  const urls = []
+  const submitTs = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = async (url, init = {}) => {
+    const u = new URL(String(url))
+    if (u.pathname.endsWith('/task/submit')) {
+      submitTs.push({ at: Date.now(), clienttime: u.searchParams.get('clienttime') })
+    }
+    urls.push(String(url))
+    return mockFetchFactory([], { signed: true, plat: { 45: { done: 0, max: 2 } } })(url, init)
+  }
+  const startReal = Date.now()
+  try {
+    // 只让任务 45 未满 2 次，其它全满，控制耗时约 2 秒
+    const realStart = Date.now()
+    await runStdCoinStep({
+      prev: { signonTried: true, chest: { count: 50, max: 50, exhausted: true }, meals: { ids: [1, 2, 3, 4], exhausted: true }, taskCounts: {} },
+      token: 't', userid: '10001', today: '2027-01-01', now: realStart, startMin: 0, maxCalls: 12,
+      fetchImpl: globalThis.fetch, sleepImpl: null, // 不传 sleepImpl = 线上真实路径
+    })
+    const elapsed = Date.now() - realStart
+    assert.ok(submitTs.length >= 1)
+    for (const s of submitTs) {
+      // 请求时间戳绝不超过真实时间 5 秒以上（旧虚拟时钟会把 ts 推到未来）
+      const tsMs = Number(s.clienttime) * 1000
+      assert.ok(Math.abs(tsMs - s.at) < 5000, `签名时间戳应贴近真实时钟，偏差 ${tsMs - s.at}ms`)
+    }
+    void startReal
+    void elapsed
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('回归 Bug2：宝箱在平台无冷却时自动连续领取（单批最多 10 次后给有限续跑点，不立刻判 done）', async () => {
+  const now = 1798704000000
+  const submits = []
+  const sharedMock = mockFetchFactory([], {
+    signed: true,
+    meals: [{ id: 1, state: 1 }, { id: 2, state: 1 }, { id: 3, state: 1 }, { id: 4, state: 1 }],
+    plat: { 1105: { done: 0, max: 50 }, 1107: { done: 10, max: 10 }, 45: { done: 50, max: 50 }, 1123: { done: 1, max: 1 }, 2103: { done: 1, max: 1 }, 1139: { done: 5, max: 5 }, 1175: { done: 1, max: 1 }, 9: { done: 2, max: 2 }, 1160: { done: 1, max: 1 } },
+  })
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return sharedMock(url, init)
+  }
+  const r = await runStdCoinStep({ prev: { signonTried: true }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 40, fetchImpl: spy, sleepImpl: async () => {} })
+  const chestSubmits = submits.filter((x) => x === 1105).length
+  assert.equal(chestSubmits, 10, `单批应自动连领 10 个宝箱，实际 ${chestSubmits}`)
+  assert.equal(r.state.chest.count, 10)
+  assert.equal(r.state.phase, 'running')
+  assert.ok(r.state.nextCheckAt > now && r.state.nextCheckAt <= now + 10 * 60 * 1000, '宝箱未领完时必须安排短时间后续跑，不能漏领')
+})
+
+test('回归 Bug2：宝箱冷却中 nextAt 未到时不空发白跑 /task/info，精确等 nextAt 唤醒', async () => {
+  const now = 1798704000000
+  const urls = []
+  const chestNext = now + 22 * 60000 // 22 分钟后冷却结束（非整点）
+  const spy = async (url, init = {}) => {
+    urls.push(String(url))
+    if (String(url).includes('/task/info') && String(url).includes('taskid=1105')) {
+      throw new Error('冷却未到期不应请求宝箱 /task/info')
+    }
+    return mockFetchFactory([], { signed: true, meals: [{ id: 1, state: 1 }, { id: 2, state: 1 }, { id: 3, state: 1 }, { id: 4, state: 1 }], plat: { 1105: { done: 10, max: 50 }, 45: { done: 50, max: 50 }, 1107: { done: 10, max: 10 } } })(url, init)
+  }
+  const r = await runStdCoinStep({ prev: { signonTried: true, chest: { count: 10, max: 50, due: true, nextAt: chestNext } }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 30, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.ok(!urls.some((u) => u.includes('/task/info') && u.includes('1105')), 'nextAt 未到不白发宝箱 info')
+  assert.equal(r.state.nextCheckAt, chestNext, 'nextCheckAt 必须精确等于宝箱冷却结束时间（非整点）')
+})
+
+test('回归 Bug3：管理员 /api/accounts 下发字段与前端 renderStdCoin 一致，访客无 stdCoin', async () => {
+  const env = makeEnv()
+  const tokenEnc = await __test.sealToken(env, 'std-token-abc')
+  await __test.mutateAccounts(env, (s) => ({
+    ...s,
+    accounts: [{ userid: 'u100', nickname: '本人号', addedAt: new Date().toISOString(), tokenEnc, stdCoinEnabled: true, checkin: __test.emptyCheckin(__test.cnDate()), stdCoin: { date: __test.cnDate(), chest: { count: 17, max: 50 }, meals: { ids: [1, 2, 3] }, roundLog: [{ at: Date.now(), label: '宝箱', delta: 88 }], earnedToday: 500 } }],
+    source: 'add',
+  }))
+  const adminRes = await worker.fetch(makeReq('/api/accounts', { headers: { 'X-Auth': env.ADMIN_TOKEN } }), env)
+  assert.equal(adminRes.status, 200)
+  const adminData = await adminRes.json()
+  const sc = adminData.accounts[0].stdCoin
+  assert.equal(sc.chestCount, 17)
+  assert.equal(sc.mealCount, 3)
+  assert.equal(sc.rounds.length, 1)
+
+  const sid = 'visitor-s'
+  await env.STATE.put(`gsess:${sid}`, JSON.stringify({ userids: ['u100'], nicks: {}, profiles: {}, last: 'u100', exp: Date.now() + 1e6, createdAt: Date.now() }))
+  const vRes = await worker.fetch(makeReq('/api/accounts', { headers: { Cookie: `kg_sess=${sid}` } }), env)
+  const vData = await vRes.json()
+  assert.equal('stdCoin' in vData.accounts[0], false)
+  assert.equal(vData.accounts[0].stdCoinEnabled, false)
+})
+
+test('回归 Bug5：手动与自动并发互斥——同账号锁冲突返回 409，不互相覆盖进度，锁最终释放', async () => {
+  const env = makeEnv()
+  const tokenEnc = await __test.sealToken(env, 'std-token-abc')
+  await __test.mutateAccounts(env, (s) => ({
+    ...s,
+    accounts: [{ userid: 'u100', nickname: '本人号', addedAt: new Date().toISOString(), tokenEnc, stdCoinEnabled: true, checkin: { ...__test.emptyCheckin(__test.cnDate()), time: '00:05' }, stdCoin: { date: __test.cnDate(), chest: { count: 1, max: 50 } } }],
+    source: 'add',
+  }))
+  const urls = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = mockFetchFactory(urls)
+  try {
+    const [r1, r2] = await Promise.all([
+      worker.fetch(makeReq('/api/std-coin/run', { method: 'POST', body: { userid: 'u100' }, headers: { 'X-Auth': env.ADMIN_TOKEN } }), env),
+      worker.fetch(makeReq('/api/std-coin/run', { method: 'POST', body: { userid: 'u100' }, headers: { 'X-Auth': env.ADMIN_TOKEN } }), env),
+    ])
+    assert.equal(r1.status, 200)
+    assert.equal(r2.status, 409, '并发第二个手动请求应被账号锁拦截返回 409')
+    // 锁已释放：稍候第三次请求可以正常执行
+    const r3 = await worker.fetch(makeReq('/api/std-coin/run', { method: 'POST', body: { userid: 'u100' }, headers: { 'X-Auth': env.ADMIN_TOKEN } }), env)
+    assert.equal(r3.status, 200)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
+test('回归 Bug8：startMinutes 为 23:30 等大于 23:00 的原生签到时间时保留真实值（不被重置为 0）', async () => {
+  const now = Date.UTC(2027, 0, 1, 15, 20, 0) // 23:20 北京
+  const res = await runStdCoinStep({ prev: null, token: 't', userid: '1', today: '2027-01-01', now, startMin: 1410, fetchImpl: mockFetchFactory([]), sleepImpl: async () => {} })
+  assert.equal(res.state.startMin, 1410, '23:30 签到时间应保留 1410 分钟')
+  assert.equal(normalizeStdCoin({}, '2027-01-01', 1410).startMin, 1410)
+})
+
+test('防虚假跳过 1：手动 runNow 绕过本地软退避与宝箱/餐补软冷却，立即向平台核实领取', async () => {
+  const now = 1798704000000
+  const submits = []
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([], { signed: true, plat: { 45: { done: 2, max: 50 }, 1105: { done: 5, max: 50 } }, meals: [{ id: 11, state: 0 }] })(url, init)
+  }
+  await runStdCoinStep({
+    prev: { date: '2027-01-01', signonTried: true, taskRetryAt: { 45: now + 10 * 60000 }, chest: { count: 5, max: 50, due: true, nextAt: now + 10 * 60000 }, meals: { ids: [], nextAt: now + 10 * 60000 } },
+    token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 30, source: 'manual', fetchImpl: spy, sleepImpl: async () => {},
+  })
+  assert.ok(submits.includes(45), '手动执行必须无视 taskRetryAt 立即提交 45')
+  assert.ok(submits.includes(1105), '手动执行必须无视本地宝箱软冷却立即核实领取')
+  assert.ok(submits.includes(1108), '手动执行必须无视本地餐补软冷却立即核实领取')
+})
+
+test('防虚假跳过 2：软退避期内只要平台只读 done_count 增长（用户在 App 新做次数）立即放行领取', async () => {
+  const now = 1798704000000
+  const submits = []
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([], { signed: true, plat: { 45: { done: 12, max: 50 } }, meals: [] })(url, init)
+  }
+  await runStdCoinStep({
+    prev: { date: '2027-01-01', signonTried: true, chest: { count: 50, max: 50, exhausted: true }, meals: { ids: [1, 2, 3, 4] }, taskPlatDone: { 45: 10 }, taskRetryAt: { 45: now + 10 * 60000 } },
+    token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 30, source: 'auto', fetchImpl: spy, sleepImpl: async () => {},
+  })
+  assert.ok(submits.includes(45), '平台 done 从 10 增长到 12 说明有新可领次数，即使软退避未到也必须立即提交')
+
+  // 对照组：平台 done 未增长（仍 10），软退避未到期 -> 不盲目 submit
+  const s2 = []
+  const spy2 = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) s2.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([], { signed: true, plat: { 45: { done: 10, max: 50 } }, meals: [] })(url, init)
+  }
+  await runStdCoinStep({
+    prev: { date: '2027-01-01', signonTried: true, chest: { count: 50, max: 50, exhausted: true }, meals: { ids: [1, 2, 3, 4] }, taskPlatDone: { 45: 10 }, taskRetryAt: { 45: now + 10 * 60000 } },
+    token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 30, source: 'auto', fetchImpl: spy2, sleepImpl: async () => {},
+  })
+  assert.equal(s2.includes(45), false, '平台进度没涨且软退避未到期才不重复写提交')
+})
+
+test('防虚假跳过 3：单任务超时/异常只退避该任务，不设全局 earnPauseUntil 冻结宝箱和其它任务', async () => {
+  const now = 1798704000000
+  const submits = []
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) {
+      const tid = Number(JSON.parse(init.body).taskid)
+      submits.push(tid)
+      if (tid === 45) return new Response(JSON.stringify({ status: 0, errcode: -1, error: '网络超时' }), { status: 200 })
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 66 }, state: { done_count: 1, max_done_count: 50 } } }), { status: 200 })
+    }
+    return mockFetchFactory([], { signed: true, plat: { 45: { done: 0, max: 50 }, 1123: { done: 0, max: 1 }, 1105: { done: 0, max: 50 } } })(url, init)
+  }
+  const r = await runStdCoinStep({ prev: { signonTried: true }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 30, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.equal(r.state.earnPauseUntil, 0, '单任务超时不应触发全局停摆')
+  assert.ok(r.state.taskRetryAt['45'] > now, '失败的任务自身应写入 15 分钟复检')
+  assert.ok(submits.includes(1123), '45 超时后，其它任务 1123 仍必须正常提交领取')
+  assert.ok(submits.includes(1105), '45 超时后，宝箱仍必须正常领取')
+  assert.ok(r.state.earnedToday > 0, '其它任务收益必须真实入账')
+})
+
+test('防虚假跳过 4：isShow=false（不在首页展示）的白名单任务只要平台 done<max 仍正常提交', async () => {
+  const now = 1798704000000
+  const submits = []
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([], { signed: true, plat: { 45: { done: 0, max: 50, show: false } } })(url, init)
+  }
+  await runStdCoinStep({ prev: { signonTried: true, chest: { count: 50, max: 50, exhausted: true }, meals: { ids: [1, 2, 3, 4] } }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 30, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.ok(submits.includes(45), '隐藏展示但平台有剩余次数的任务不得被跳过')
+})
+
+test('防虚假跳过 5：绝不凭 submit 错误码猜满判死——错误码返回后只写 15 分钟退避并纳入下次唤醒点', async () => {
+  const now = 1798704000000
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) {
+      return new Response(JSON.stringify({ status: 0, errcode: 50003, error: '已达上限' }), { status: 200 })
+    }
+    return mockFetchFactory([], { signed: true, meals: [{ id: 1, state: 1 }, { id: 2, state: 1 }, { id: 3, state: 1 }, { id: 4, state: 1 }], plat: { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 }, 45: { done: 3, max: 50 }, 1123: { done: 1, max: 1 }, 2103: { done: 1, max: 1 }, 1139: { done: 5, max: 5 }, 1175: { done: 1, max: 1 }, 9: { done: 2, max: 2 }, 1160: { done: 1, max: 1 } } })(url, init)
+  }
+  const r = await runStdCoinStep({ prev: { signonTried: true }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 30, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.equal(r.state.phase, 'running', '平台只读 done=3/50 未满，即便 submit 报 50003 也绝不能判 done 睡到明天')
+  assert.equal(r.state.nextCheckAt, r.state.taskRetryAt['45'], 'nextCheckAt 必须接上该任务的 15 分钟复检唤醒点，不漏排')
+})
+
+test('防虚假跳过 6：平台只返回 3 餐已领（第 4 餐宵夜未下发）时不误判餐补齐，不睡到明天漏掉宵夜', async () => {
+  const now = Date.UTC(2027, 0, 1, 3, 0, 0) // 上午 11:00 北京
+  const platAllFull = { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 }, 45: { done: 50, max: 50 }, 1123: { done: 1, max: 1 }, 2103: { done: 1, max: 1 }, 1139: { done: 5, max: 5 }, 1175: { done: 1, max: 1 }, 9: { done: 2, max: 2 }, 1160: { done: 1, max: 1 } }
   const r = await runStdCoinStep({
-    prev: { signonTried: true },
-    token: 't', userid: '1', today: '2027-01-02', now: t2230, startMin: 300, maxCalls: 30,
-    fetchImpl: mockFetchFactory([], { signed: true, meals: [], plat: { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 } } }),
+    prev: { signonTried: true }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 5, maxCalls: 30,
+    fetchImpl: mockFetchFactory([], { signed: true, plat: platAllFull, meals: [{ id: 1, state: 1 }, { id: 2, state: 1 }, { id: 3, state: 1 }] }),
     sleepImpl: async () => {},
   })
-  assert.equal(r.state.phase, 'done')
-  const next2300 = Date.UTC(2027, 0, 1, 15, 0, 0) // 当天 23:00 北京
-  assert.equal(r.state.nextCheckAt, next2300, '22:30 做完后下一个整点 23:00 不在静默期，应在 23:00 检测')
-  assert.equal(stdCoinDue({ stdCoin: r.state }, next2300, 300), true, '23:00 整点允许触发检测')
+  assert.equal(r.state.meals.exhausted, false, '只返回 3 餐不能标记 4 餐全部毕业')
+  assert.equal(r.state.phase, 'running', '宵夜未领绝不能 phase=done 睡到明天')
+  assert.ok(r.state.nextCheckAt < nextDayStartAt(5, now), '必须在今天稍后继续醒来查餐补')
+})
 
-  // 23:05 完成本批，下一整点已是次日 00:00，顺延至次日签到开始时刻 05:00
-  const t2305 = Date.UTC(2027, 0, 1, 15, 5, 0)
-  const next5am = Date.UTC(2027, 0, 1, 21, 0, 0) // 次日 05:00 北京
-  assert.equal(nextHourlyCheckAt(t2305, 300), next5am, '23:05 完成后应跳过静默期顺延到次日 05:00')
-  assert.equal(nextHourlyCheckAt(t2305, 5), Date.UTC(2027, 0, 1, 16, 5, 0), '默认签到 00:05 时顺延到次日 00:05')
+test('防虚假跳过 7：线上真实时钟路径跨 23:10 立即刹车，跨点后 0 写请求且收尾不查余额，顺延次日签到时间', async () => {
+  const tStart = Date.UTC(2027, 0, 1, 15, 8, 50) // 北京 23:08:50
+  let mockNow = tStart
+  const origDateNow = Date.now
+  const origSetTimeout = globalThis.setTimeout
+  Date.now = () => mockNow
+  // 每次线上真实 setTimeout 立即执行并把真实时钟推进 20 秒，模拟真实网络与间隔耗时跨过 23:10
+  globalThis.setTimeout = (fn) => { mockNow += 20 * 1000; fn(); return 0 }
+
+  const submitTimes = []
+  const urlTimes = []
+  const baseMock = mockFetchFactory([], { signed: false, plat: { 1105: { done: 0, max: 50 }, 45: { done: 0, max: 50 } } })
+  const spy = async (url, init = {}) => {
+    urlTimes.push({ url: String(url), t: Date.now() })
+    if (String(url).includes('/task/submit')) submitTimes.push(Date.now())
+    return baseMock(url, init)
+  }
+  try {
+    const r = await runStdCoinStep({
+      prev: null, token: 't', userid: '1', today: '2027-01-01', now: tStart, startMin: 5, maxCalls: 30,
+      fetchImpl: spy, sleepImpl: null, // 线上真实路径（Date.now + setTimeout）
+    })
+    const restBoundary = Date.UTC(2027, 0, 1, 15, 10, 0)
+    assert.ok(submitTimes.length > 0, '23:08:50 起始应已正常做过一部分任务')
+    assert.ok(submitTimes.every((t) => t < restBoundary), '23:10:00 之后绝不能再发出任何 submit 写请求')
+    assert.equal(urlTimes.filter((x) => x.t >= restBoundary).length, 0, '跨过 23:10 后连收尾 /user/info 都不再请求')
+    assert.equal(r.state.phase, 'running')
+    assert.equal(r.state.nextCheckAt, nextDayStartAt(5, restBoundary), '跨点收尾后必须精确睡到次日原生签到时间')
+  } finally {
+    Date.now = origDateNow
+    globalThis.setTimeout = origSetTimeout
+  }
+})
+
+test('二次复盘防饿死：45 单批不抢光预算导致高价值 1123/2103 被跳过——优先跑小次数高价值任务，45 最后吃剩余预算', async () => {
+  const now = 1798704000000
+  const submits = []
+  const sharedMock = mockFetchFactory([], {
+    signed: true,
+    meals: [{ id: 1, state: 1 }, { id: 2, state: 1 }, { id: 3, state: 1 }, { id: 4, state: 1 }],
+    plat: {
+      1105: { done: 0, max: 50 }, 1107: { done: 10, max: 10 },
+      45: { done: 0, max: 50 }, 1123: { done: 0, max: 1 }, 2103: { done: 0, max: 1 },
+    },
+  })
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return sharedMock(url, init)
+  }
+  await runStdCoinStep({
+    prev: { signonTried: true }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 0,
+    maxCalls: 18, fetchImpl: spy, sleepImpl: async () => {}, // 故意给小预算制造资源竞争
+  })
+  assert.ok(submits.includes(1123), '即便预算紧张，高价值任务 1123 也必须优先于 45 提交')
+  assert.ok(submits.includes(2103), '2103 也必须优先于 45 提交')
+  const first45Idx = submits.indexOf(45)
+  if (first45Idx !== -1) {
+    assert.ok(submits.indexOf(1123) < first45Idx, '1123 必须排在 45 之前执行')
+  }
+})
+
+test('二次复盘防误跳：平台任务 max_done_count=0（上限字段缺失）时允许尝试 1 次，且绝不据此判全满睡到明天', async () => {
+  const now = Date.UTC(2027, 0, 1, 2, 0, 0) // 北京 10:00
+  const submits = []
+  const plat = { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 }, 45: { done: 0, max: 0 }, 1123: { done: 1, max: 1 }, 2103: { done: 1, max: 1 }, 1139: { done: 5, max: 5 }, 1175: { done: 1, max: 1 }, 9: { done: 2, max: 2 }, 1160: { done: 1, max: 1 } }
+  const shared = mockFetchFactory([], { signed: true, plat, meals: [{ id: 1, state: 1 }, { id: 2, state: 1 }, { id: 3, state: 1 }, { id: 4, state: 1 }] })
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return shared(url, init)
+  }
+  const r = await runStdCoinStep({ prev: { signonTried: true }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 5, maxCalls: 30, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.ok(submits.includes(45), 'max 字段为 0 但有平台任务时也应允许试 1 次，不直接跳过漏币')
+  assert.equal(r.state.phase, 'running', 'max<=0 不是全满证据，不能据此睡到明天')
+  assert.ok(r.state.nextCheckAt < nextDayStartAt(5, now), '必须安排今天内再次复检')
+})
+
+test('二次复盘：宝箱计数本地只增不减（平台 submit 返回滞后 done_count 时不回退），抽奖成功后同步平台进度快照', async () => {
+  const now = 1798704000000
+  // 宝箱平台列表 done=5，submit 返回滞后 done_count=5（其实已领到第 6 个），本地必须计为 >=6 不回退
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) {
+      const tid = Number(JSON.parse(init.body).taskid)
+      if (tid === 1105) {
+        return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 88 }, state: { done_count: 5, max_done_count: 50, next_award_time: 0 } } }), { status: 200 })
+      }
+      if (tid === 1107) {
+        return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 30 }, state: { done_count: 1, max_done_count: 10 } } }), { status: 200 })
+      }
+    }
+    return mockFetchFactory([], { signed: true, plat: { 1105: { done: 5, max: 50 }, 1107: { done: 0, max: 10 } }, meals: [{ id: 1, state: 1 }, { id: 2, state: 1 }, { id: 3, state: 1 }, { id: 4, state: 1 }] })(url, init)
+  }
+  const r = await runStdCoinStep({ prev: { signonTried: true }, token: 't', userid: '1', today: '2027-01-01', now, startMin: 0, maxCalls: 40, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.ok(r.state.chest.count >= 10, `平台 done 滞后返回 5 时本地计数必须递增到 >=10，实际 ${r.state.chest.count}`)
+  assert.equal(r.state.taskPlatDone[1107], 1, '抽奖成功后 taskPlatDone 快照应同步为最新完成次数，避免下轮误判进度新增绕过退避')
 })
 
 test('源码审计：src 与前端不存在现金提现接口、流水线模块或微信提现绑定', () => {

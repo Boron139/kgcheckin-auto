@@ -22,6 +22,7 @@ const CLIENTVER = '20909'
 const SRCAPPID = '2919'
 
 export const STD_COIN_CHEST_TASKID = 1105
+const MEAL_MAX = 4
 export const STD_COIN_MEAL_TASKID = 1108
 export const TICKET_SALT = 't6us8yan^mEtWj7P'
 
@@ -50,15 +51,21 @@ export const STD_COIN_TASK_NAMES = {
   1175: '会员每日大额金币', 9: '看视频领奖励', 1160: '天天看广告',
 }
 // 普通版日常赚金币任务表（上限为该任务每天最多尝试提交次数）
-const TERMINAL_CODES = new Set([50003, 50028, 50054, 11005]) // 仅真正表示已领完/已达上限的码；50053 签名过期、50048 参数错误绝不当成已领完
-const CHEST_DAILY_MAX = 50
-const MEAL_MAX = 4
+// 仅平台只读接口 done>=max 才算任务已满；绝不凭 submit 的猜测错误码把任务判死跳过。
+// 全局限频信号（30000 操作频繁等）才触发全局短暂冷却；单任务超时/参数错误只退避该任务自身。
+function isGlobalRateLimit(errcode, errorText) {
+  const n = Number(errcode)
+  if (n === 30000) return true
+  const t = String(errorText || '')
+  if (/安全验证|滑块|验证码|51002/.test(t)) return false
+  return /操作太频繁|操作过快|请求频繁|频率太快/.test(t)
+}
 
 function isStdTempBusy(errcode, errorText) {
+  if (isGlobalRateLimit(errcode, errorText)) return true
   const n = Number(errcode)
   if (n === 10002 || n === -1) return true
-  const s = String(errorText || '')
-  return /系统繁忙|稍后重试|操作过快|操作太频繁|请求频繁|频率太快|timeout|超时|网络异常/i.test(s) && !/安全验证|滑块|验证码|51002/.test(s)
+  return /系统繁忙|稍后重试|timeout|超时|网络异常/i.test(String(errorText || ''))
 }
 
 function errCode(body) {
@@ -121,13 +128,15 @@ const VERIFIED_TASK_IDS = [45, 1123, 2103, 1139, 1175, 9, 1160]
 const VERIFIED_TASKS = VERIFIED_TASK_IDS.map((id) => ({ id, lottery: false }))
 
 export const STD_COIN_DEFAULT_START_MIN = 0 // 与仓库原生 DEFAULT_START = '00:00' 一致
-export const STD_COIN_REST_START_MIN = 23 * 60 + 10 // 北京时间 23:10 起进入静默，23:00–23:09 仍允许检测
+export const STD_COIN_REST_START_MIN = 23 * 60 + 10 // 北京时间 23:10 起静默；23:00–23:09 允许检测与执行
+export const STD_COIN_MIN_CONT_GAP = 2 * 60 * 1000 // 批次被预算/单批上限截断后的最小续跑间隔 2 分钟
+const EVENT_RECHECK_FALLBACK_MS = 15 * 60 * 1000
 
 export function sanitizeStartMin(v) {
   const n = Number(v)
   if (!Number.isFinite(n)) return STD_COIN_DEFAULT_START_MIN
   const i = Math.floor(n)
-  return i >= 0 && i <= 23 * 60 ? i : STD_COIN_DEFAULT_START_MIN
+  return i >= 0 && i < 24 * 60 ? i : STD_COIN_DEFAULT_START_MIN
 }
 
 function fmtMinOfDay(m) {
@@ -135,29 +144,41 @@ function fmtMinOfDay(m) {
   return String(Math.floor(x / 60)).padStart(2, '0') + ':' + String(x % 60).padStart(2, '0')
 }
 
-/** 计算下一整点检测时间：例如 6:42 完成 -> 7:00；若下一整点落在 23:10–24:00 静默期或签到开始时间前，则顺延至下一个签到开始时刻（22:30 完成仍落在 23:00 整点检测） */
-export function nextHourlyCheckAt(nowMs, startMin = STD_COIN_DEFAULT_START_MIN) {
-  const sm = sanitizeStartMin(startMin)
-  const shifted = Number(nowMs) + 8 * 3600 * 1000
-  const bj = new Date(shifted)
-  const nextShifted = (Math.floor(shifted / 3600000) + 1) * 3600000
-  const nb = new Date(nextShifted)
-  const nextMinOfDay = nb.getUTCHours() * 60 + nb.getUTCMinutes()
-  if (nextMinOfDay >= STD_COIN_REST_START_MIN || nextMinOfDay < sm) {
-    const todayMidnightShifted = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 0, 0, 0)
-    let target = todayMidnightShifted + sm * 60000
-    while (target <= shifted) target += 24 * 3600 * 1000
-    return target - 8 * 3600 * 1000
-  }
-  return nextShifted - 8 * 3600 * 1000
+function bjParts(ms) {
+  const d = new Date(Number(ms) + 8 * 3600 * 1000)
+  return { ymd: d.toISOString().slice(0, 10), min: d.getUTCHours() * 60 + d.getUTCMinutes() }
 }
 
-/** 是否在允许执行的时间窗口内：今日签到开始时刻起（含）至北京时间 23:10（不含） */
+/** 下一个原生签到开始时刻（严格晚于 nowMs 的下一个 sm:00 北京时间点） */
+export function nextDayStartAt(sm, nowMs = Date.now()) {
+  const s = sanitizeStartMin(sm)
+  const shifted = Number(nowMs) + 8 * 3600 * 1000
+  const d = new Date(shifted)
+  const dayUtc = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0)
+  let target = dayUtc + s * 60000
+  while (target <= shifted) target += 24 * 3600 * 1000
+  return target - 8 * 3600 * 1000
+}
+
+/** 是否处于允许执行的时间窗口：今日签到开始时刻（含）至北京时间 23:10（不含） */
 export function stdCoinWindowAllowed(nowMs = Date.now(), startMin = STD_COIN_DEFAULT_START_MIN) {
   const sm = sanitizeStartMin(startMin)
-  const d = new Date(Number(nowMs) + 8 * 3600 * 1000)
-  const minNow = d.getUTCHours() * 60 + d.getUTCMinutes()
+  const minNow = bjParts(nowMs).min
   return minNow >= sm && minNow < STD_COIN_REST_START_MIN
+}
+
+/** 把候选唤醒时间收敛到允许窗口：落入 23:10–24:00 或早于签到时间时顺延到下一个签到开始时刻 */
+function fitToWindow(targetMs, sm, baseMs) {
+  let t = Math.max(Number(targetMs) || 0, Number(baseMs) + 45 * 1000)
+  if (sm >= STD_COIN_REST_START_MIN) return t // 签到时间本身落在静默段：保持状态由窗口闸门拦截
+  for (let i = 0; i < 3; i += 1) {
+    const minNow = bjParts(t).min
+    if (minNow >= sm && minNow < STD_COIN_REST_START_MIN) return t
+    const nextStart = nextDayStartAt(sm, t)
+    if (nextStart <= t) return t + 15 * 60 * 1000
+    t = nextStart
+  }
+  return t
 }
 
 export function normalizeStdCoin(prev, today, startMin = null) {
@@ -172,18 +193,27 @@ export function normalizeStdCoin(prev, today, startMin = null) {
     const t = Number(rawRetry[k]) || 0
     if (t) taskRetryAt[k] = t
   }
+  const rawPlatDone = sameDay && raw.taskPlatDone && typeof raw.taskPlatDone === 'object' ? raw.taskPlatDone : {}
+  const taskPlatDone = {}
+  for (const k of Object.keys(rawPlatDone)) taskPlatDone[k] = Number(rawPlatDone[k]) || 0
+  const rawTry = sameDay && raw.taskLastTryAt && typeof raw.taskLastTryAt === 'object' ? raw.taskLastTryAt : {}
+  const taskLastTryAt = {}
+  for (const k of Object.keys(rawTry)) taskLastTryAt[k] = Number(rawTry[k]) || 0
   return {
     date: today,
     startMin: sm,
-    phase: raw.phase === 'done' ? 'done' : 'running',
-    nextCheckAt: Number(raw.nextCheckAt) || 0,
+    // phase='done' 仅表示“今日平台侧已全满睡到明天”；其余均为 running 按 nextCheckAt 事件唤醒
+    phase: sameDay && raw.phase === 'done' ? 'done' : 'running',
+    nextCheckAt: sameDay ? Number(raw.nextCheckAt) || 0 : 0,
     balance: sameDay && raw.balance != null ? Number(raw.balance) : null,
     earnedToday: sameDay ? Math.max(0, Number(raw.earnedToday) || 0) : 0,
     signon: sameDay ? Math.max(0, Number(raw.signon) || 0) : 0,
     signonTried: sameDay ? Boolean(raw.signonTried) : false,
     signonNextAt: sameDay ? Number(raw.signonNextAt) || 0 : 0,
     taskCounts: sameDay && raw.taskCounts && typeof raw.taskCounts === 'object' ? { ...raw.taskCounts } : {},
-    taskRetryAt, // taskid -> 下次允许再次写提交的时间戳（对平台已满的任务只做只读检查，绝不盲目提交）
+    taskRetryAt, // 单任务 15 分钟软退避；平台 done 有新增时无视此软退避立即领取
+    taskPlatDone, // 上次只读平台 done_count 快照，用于识别用户在 App 新完成的次数
+    taskLastTryAt, // taskid -> 上次实际 submit 时间，用于跨批次 LRU 公平轮换防预算挤占
     lastBalDelta: sameDay && raw.lastBalDelta != null ? Number(raw.lastBalDelta) : 0,
     earnPauseUntil: sameDay ? Number(raw.earnPauseUntil) || 0 : 0,
     chest: {
@@ -194,12 +224,14 @@ export function normalizeStdCoin(prev, today, startMin = null) {
       exhausted: sameDay ? Boolean(c.exhausted) : false,
     },
     meals: {
-      ids: sameDay && Array.isArray(m.ids) ? m.ids.map(Number) : [],
+      ids: sameDay && Array.isArray(m.ids) ? [...new Set(m.ids.map(Number))] : [],
       nextAt: sameDay ? Number(m.nextAt) || 0 : 0,
       exhausted: sameDay ? Boolean(m.exhausted) : false,
+      lastOpenMealPending: sameDay ? Boolean(m.lastOpenMealPending) : false,
     },
     roundLog: sameDay && Array.isArray(raw.roundLog) ? raw.roundLog.slice(-30) : [],
     lastRunAt: Number(raw.lastRunAt) || 0,
+    lastDoneAt: sameDay ? Number(raw.lastDoneAt) || 0 : 0,
     lastMsg: String(raw.lastMsg || ''),
     loginExpired: Boolean(raw.loginExpired),
   }
@@ -240,31 +272,89 @@ export function publicStdCoinState(s, enabled = false) {
   }
 }
 
-/** 北京时间 23:10–24:00 静默保护窗口：23:00–23:09 不静默，23:10 起不执行任何新任务 */
+/** 北京时间 23:10–24:00 静默保护窗口：23:00–23:09 不静默，23:10 起不执行 */
 export function stdCoinRestWindow(nowMs = Date.now()) {
-  const d = new Date(Number(nowMs) + 8 * 3600 * 1000)
-  return d.getUTCHours() * 60 + d.getUTCMinutes() >= STD_COIN_REST_START_MIN
+  return bjParts(nowMs).min >= STD_COIN_REST_START_MIN
 }
 
-/** 定时调度判定：
- *  - 未到签到开始时间或处于 23:10–24:00 静默期 -> 不执行；
- *  - 跨天 -> 进入新的一天执行；
- *  - phase === 'running'（上批任务未执行完） -> 距上次推进满 3 分钟即可继续做完（不按整点触发新检测）；
- *  - phase === 'done'（已全部执行完） -> 必须到达 nextCheckAt（下一整点，或次日签到开始时刻）才做整点检测。
+/** 事件驱动唤醒判定（每分钟由 Cron 在本地内存检查一次，不到点 0 请求、不拿锁）：
+ *  - 不在签到开始时间至 23:10 窗口内 -> 不执行；
+ *  - 全局限频硬退避期内 -> 不自动执行；
+ *  - 跨天 -> 到点即开启新一轮；
+ *  - 有 nextCheckAt（精确事件唤醒点） -> 到点即执行，不要求整点。
  */
 export function stdCoinDue(acc, nowMs = Date.now(), startMin = null) {
   const s = (acc && acc.stdCoin) || {}
   const sm = sanitizeStartMin(startMin != null ? startMin : s.startMin)
   if (!stdCoinWindowAllowed(nowMs, sm)) return false
   if (Number(s.earnPauseUntil || 0) > nowMs) return false
-  const todayCn = new Date(Number(nowMs) + 8 * 3600 * 1000).toISOString().slice(0, 10)
+  const todayCn = bjParts(nowMs).ymd
   if (s.date !== todayCn) return true
-  if (s.phase === 'done') {
-    const nextAt = Number(s.nextCheckAt) || 0
-    return nextAt > 0 && nowMs >= nextAt
-  }
+  const nextAt = Number(s.nextCheckAt) || 0
+  if (nextAt > 0) return nowMs >= nextAt
+  if (s.phase === 'done') return false
   const last = Number(s.lastRunAt) || 0
-  return nowMs - last >= 3 * 60 * 1000
+  return nowMs - last >= 3 * 60 * 1000 // 仅兼容历史无 nextCheckAt 数据，新数据一律走 nextCheckAt
+}
+
+/** 计算下一次事件驱动唤醒时间与“今日是否全满”：
+ *  - 今日全满必须同时满足：平台列表本轮读取成功、签到已确认、宝箱平台满、餐补平台满、白名单任务平台 done>=max；
+ *    全满后 phase='done'，nextCheckAt = 次日原生签到时刻（中途不再按整点醒来空跑）。
+ *  - 未全满：取宝箱冷却到期、餐补下次检查、单任务 15 分钟退避、签到退避、预算续跑中的最早事件时间。
+ */
+export function computeNextRunAt(state, startMin = STD_COIN_DEFAULT_START_MIN, nowMs = Date.now(), platTasks = {}, opts = {}) {
+  const time = Number(nowMs) || Date.now()
+  const sm = sanitizeStartMin(startMin)
+  const c = state.chest || {}
+  const m = state.meals || {}
+  const chestMax = Number(c.max) || 50
+  const chestFull = Boolean(c.exhausted) || (Number(c.count) || 0) >= chestMax
+  const mealsFull = Boolean(m.exhausted) || (Array.isArray(m.ids) && m.ids.length >= MEAL_MAX)
+  const platLoaded = opts.platLoaded != null ? Boolean(opts.platLoaded) : Boolean(platTasks && Object.keys(platTasks).length)
+
+  let allPlatFull = platLoaded
+  const watchIds = [...new Set([1107, ...VERIFIED_TASK_IDS])]
+  for (const id of watchIds) {
+    const pst = platTasks ? platTasks[id] : null
+    if (!pst) continue // 平台未下发该任务（未开放给本号）不阻塞毕业
+    const max = Number(pst.max) || 0
+    if (max > 0 && Number(pst.done || 0) >= max) {
+      delete state.taskRetryAt[id] // 平台已满的任务清理残留退避，绝不重复写提交
+      continue
+    }
+    if (max <= 0) { allPlatFull = false; break } // max 字段缺失不算全满证据，不据此假毕业睡到明天
+    allPlatFull = false // 平台只读明确 done < max：只要有一个任务未满就绝不能睡到明天
+    break
+  }
+
+  const allDoneToday = Boolean(platLoaded && state.signonTried && chestFull && mealsFull && allPlatFull)
+  if (allDoneToday) {
+    return { allDoneToday: true, nextCheckAt: nextDayStartAt(sm, time) }
+  }
+
+  const candidates = []
+  if (!state.signonTried) {
+    candidates.push(Number(state.signonNextAt) > time ? Number(state.signonNextAt) : time + STD_COIN_MIN_CONT_GAP)
+  }
+  if (!chestFull) {
+    const nextAt = Number(c.nextAt) || 0
+    candidates.push(nextAt > time ? nextAt : time + STD_COIN_MIN_CONT_GAP)
+  }
+  if (!mealsFull) {
+    if (m.lastOpenMealPending) candidates.push(time + STD_COIN_MIN_CONT_GAP)
+    else {
+      const nextAt = Number(m.nextAt) || 0
+      candidates.push(nextAt > time ? nextAt : time + STD_COIN_MIN_CONT_GAP)
+    }
+  }
+  for (const k of Object.keys(state.taskRetryAt || {})) {
+    const t = Number(state.taskRetryAt[k]) || 0
+    if (t > time) candidates.push(t)
+  }
+  if (opts.budgetHit) candidates.push(time + STD_COIN_MIN_CONT_GAP)
+  if (!candidates.length) candidates.push(time + EVENT_RECHECK_FALLBACK_MS)
+  const earliest = Math.min(...candidates)
+  return { allDoneToday: false, nextCheckAt: fitToWindow(earliest, sm, time) }
 }
 
 function fmtHm(ms) {
@@ -361,13 +451,11 @@ function submitBody(userid, taskid, nowMs, { showCoins = 0, mealId = null, extra
 }
 
 /**
- * 端到端推进一小段普通版刷金币任务：
- *  1. 前置只读核验：/user/info 起始余额 + /task/sign_state 签到真实状态 + /system/infos 全量任务真实 done/max；
- *  2. 平台已满的任务绝不发 /task/submit；只有平台确认 done < max 且在已验证白名单内的任务才执行提交；
- *  3. 每笔提交必须 awards.coins > 0 才入账，空成功（coins=0）不计收益；
- *  4. 收尾再拉一次 /user/info 对账平台真实余额增量（lastBalDelta），杜绝虚假记账；
- *  5. 未做完/暂失败任务 15 分钟后重新检测（复检优先走只读列表，有新额度立刻续领），不等第二天；
- *  6. 北京时间 23:10–24:00 一律不执行任何新任务（23:00–23:09 允许继续检测）。
+ * 端到端推进普通版刷金币（事件驱动批次）：
+ *  - 时钟与间隔：默认（线上）使用真实 Date.now() 签名 + 真实 setTimeout 间隔，杜绝虚拟时钟超前导致 50053；
+ *    仅测试注入 sleepImpl 时使用随 sleep 步进的模拟时钟以便快速断言边界。
+ *  - 跳过原则：只有平台只读 done>=max 才判满跳过；单任务失败只退避该任务，平台 done 有新增立即放行领取。
+ *  - 23:10 静默与跨天：每发一次写请求前实时检查窗口，跨点立即刹车且静默期 0 上游请求。
  */
 export async function runStdCoinStep({
   prev,
@@ -385,34 +473,51 @@ export async function runStdCoinStep({
   const state = normalizeStdCoin(prev, today, sm)
   state.startMin = sm
   if (!stdCoinWindowAllowed(now, sm)) {
-    const msg = stdCoinRestWindow(now)
-      ? `23:10–24:00 静默保护时段：不执行新任务，明日签到时间（${fmtMinOfDay(sm)}）开始后恢复`
-      : `未到今日签到开始时间（${fmtMinOfDay(sm)}，跟随每日签到时间设置），暂不执行金币任务`
+    let msg
+    if (sm >= STD_COIN_REST_START_MIN) {
+      msg = `签到开始时间（${fmtMinOfDay(sm)}）处于 23:10 后静默段，普通版刷金币当日暂停，请将签到时间设在 23:10 前`
+    } else if (stdCoinRestWindow(now)) {
+      msg = `23:10–24:00 静默保护时段：不执行新任务，明日签到时间（${fmtMinOfDay(sm)}）开始后恢复`
+    } else {
+      msg = `未到今日签到开始时间（${fmtMinOfDay(sm)}，跟随每日签到时间设置），暂不执行金币任务`
+    }
     state.lastMsg = msg
     state.lastRunAt = now
+    state.nextCheckAt = sm < STD_COIN_REST_START_MIN ? nextDayStartAt(sm, now) : Number(state.nextCheckAt) || (now + 3600 * 1000)
     return { state, calls: 0, gained: 0, message: msg }
   }
 
-  let vNow = Number(now) || Date.now()
-  let calls = 0
+  const useSimClock = typeof sleepImpl === 'function'
+  let vNow = Number(now)
   const ctx = {
     token,
     userid: String(userid),
-    now: () => vNow,
+    now: () => (useSimClock ? vNow : Date.now()),
     fetchImpl,
     trackCalls: (n = 1) => { calls += Number(n) || 0 },
   }
-  let budget = Math.max(1, Math.min(32, Number(maxCalls) || 30))
+  let calls = 0
+  ctx.trackCalls = (n = 1) => { calls += Number(n) || 0 }
+  const maxBudget = Math.max(6, Math.min(45, Number(maxCalls) || 30))
+  const left = () => Math.max(0, maxBudget - calls)
+  const startDayBj = bjParts(now).ymd
+  const stillAllowed = () => stdCoinWindowAllowed(ctx.now(), sm) && bjParts(ctx.now()).ymd === startDayBj
+
+  const briefSleep = async (ms = 800) => {
+    const d = Math.max(0, Number(ms) || 0)
+    if (useSimClock) {
+      await sleepImpl(d)
+      vNow += d
+    } else if (d > 0) {
+      await new Promise((resolve) => setTimeout(resolve, d))
+    }
+  }
+
   const notes = []
   const startEarned = Number(state.earnedToday || 0)
-
-  const briefSleep = async (ms = 600) => {
-    if (sleepImpl) await sleepImpl(ms)
-    vNow += Math.max(0, Number(ms) || 0)
-  }
   const earnDelta = (coins, label, note) => {
     const c = Math.max(0, Number(coins) || 0)
-    if (c <= 0) return // 平台未发币绝不记账
+    if (c <= 0) return
     state.earnedToday += c
     pushRound(state, ctx.now(), label, c, note || label, source)
   }
@@ -430,12 +535,9 @@ export async function runStdCoinStep({
     return null
   }
 
-  let balStart = await fetchBal()
-  budget -= 1
+  const balStart = await fetchBal()
   if (balStart != null) state.balance = balStart
 
-  // 全量只读任务状态表：taskid -> { done, max, stState, infoDone }
-  let platTasks = {}
   const loadPlatTasks = async () => {
     try {
       const b = await stdCoinRequest(ctx, '/system/infos', { params: { source: '5' } })
@@ -453,13 +555,28 @@ export async function runStdCoinStep({
     } catch {}
     return null
   }
-  platTasks = await loadPlatTasks()
-  budget -= 1
+  const platTasks = (await loadPlatTasks()) || {}
+
+  // 对比上次平台 done 快照：识别用户在 App 里新完成的次数，一旦增长立即无视软退避去领取
+  const progressedIds = new Set()
+  for (const k of Object.keys(platTasks)) {
+    const curDone = Number(platTasks[k].done) || 0
+    if (state.taskPlatDone[k] != null && curDone > Number(state.taskPlatDone[k])) progressedIds.add(Number(k))
+    state.taskPlatDone[k] = curDone
+  }
+  // 平台已满（只读接口确认）的任务清理软退避，且恢复宝箱非 exhaust 标记仅由平台满额决定
+  for (const k of Object.keys(platTasks)) {
+    const pt = platTasks[k]
+    if (pt.max > 0 && pt.done >= pt.max) delete state.taskRetryAt[k]
+  }
+
+  const manual = source === 'manual'
+  let stoppedByWindow = false
+  let budgetHit = false
 
   try {
-    // 1) 签到：每轮先做只读 /task/sign_state 查询（只读不受写退避限制）；确认未签且写退避已到期才发 /task/signon
-    if (!state.signonTried && budget >= 1) {
-      budget -= 1
+    // 1) 签到：只读 /task/sign_state 核实，未签才写 /task/signon
+    if (!state.signonTried && left() >= 1 && stillAllowed()) {
       let already = false
       let signCoins = 0
       try {
@@ -476,202 +593,267 @@ export async function runStdCoinStep({
         state.signon = signCoins
         state.signonNextAt = 0
         notes.push(`今日已签到（平台核实${signCoins ? ' +' + signCoins : ''}）`)
-      } else if (ctx.now() >= Number(state.signonNextAt || 0) && budget >= 1) {
-        budget -= 1
-        const ts = Math.floor(ctx.now() / 1000)
-        const raw = await stdCoinRequest(ctx, '/task/signon', {
-          params: { source: '5', clienttime: String(ts) },
-          body: { code: String(today).replace(/-/g, '') },
-        })
-        const coins = okBody(raw) ? Math.floor(Number(raw.data && raw.data.awards && raw.data.awards.coins || 0)) || 0 : 0
-        if (coins > 0) {
-          state.signonTried = true
-          state.signon = coins
-          earnDelta(coins, '普通版金币签到', `签到到账 +${coins} 金币`)
-          notes.push(`签到 +${coins}`)
-        } else {
-          const msg = errText(raw) || `errcode ${errCode(raw)}`
-          if (okBody(raw) || /已领|已签|领取过|重复/.test(msg)) {
+      } else if ((manual || ctx.now() >= Number(state.signonNextAt || 0)) && left() >= 1) {
+        if (!stillAllowed()) { stoppedByWindow = true }
+        else {
+          const ts = Math.floor(ctx.now() / 1000)
+          const raw = await stdCoinRequest(ctx, '/task/signon', {
+            params: { source: '5', clienttime: String(ts) },
+            body: { code: String(today).replace(/-/g, '') },
+          })
+          const coins = okBody(raw) ? Math.floor(Number(raw.data && raw.data.awards && raw.data.awards.coins || 0)) || 0 : 0
+          if (coins > 0) {
             state.signonTried = true
-            notes.push('签到已确认（平台已受理或已签）')
+            state.signon = coins
+            state.signonNextAt = 0
+            earnDelta(coins, '普通版金币签到', `签到到账 +${coins} 金币`)
+            notes.push(`签到 +${coins}`)
           } else {
-            state.signonNextAt = ctx.now() + (isStdTempBusy(errCode(raw), msg) ? 20 : 30) * 60 * 1000
-            notes.push(`签到未完成（${msg}，退避后重试）`)
+            const msg = errText(raw) || `errcode ${errCode(raw)}`
+            if (okBody(raw) || /已领|已签|领取过|重复/.test(msg)) {
+              state.signonTried = true
+              notes.push('签到已确认（平台已受理或已签）')
+            } else {
+              state.signonNextAt = ctx.now() + (isStdTempBusy(errCode(raw), msg) ? 20 : 30) * 60 * 1000
+              notes.push(`签到未完成（${msg}，退避后重试）`)
+              if (isGlobalRateLimit(errCode(raw), msg)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+            }
           }
         }
       }
       await briefSleep(700)
     }
 
-    // 2) 宝箱 1105：先用本轮刚查的平台真实次数同步，再决定本轮是否可领
-    // 每次用只读 /system/infos 同步宝箱平台真实 done/max（即使已领满也准确展示 50 次）
+    // 2) 宝箱 1105：同步平台真实 done/max；可领时单批最多连续领 10 个，冷却时精确到 nextAt 唤醒
     if (platTasks[STD_COIN_CHEST_TASKID]) {
       const pc = platTasks[STD_COIN_CHEST_TASKID]
       state.chest.count = Number(pc.done) || 0
       state.chest.max = Number(pc.max) || 50
-      if (state.chest.count >= state.chest.max || (pc.done >= pc.max && pc.max > 0)) state.chest.exhausted = true
-      else if (pc.done < pc.max) state.chest.exhausted = false // 平台复检发现未满，自动恢复
+      if (pc.max > 0 && pc.done >= pc.max) state.chest.exhausted = true
+      else state.chest.exhausted = false
     }
-    if (budget >= 1 && !state.chest.exhausted && state.chest.count < state.chest.max) {
-      const chest = state.chest
-      if (chest.due && ctx.now() >= chest.nextAt && Number(state.earnPauseUntil || 0) <= ctx.now()) {
-        budget -= 1
-        const r = await coinSubmit(ctx, STD_COIN_CHEST_TASKID)
-        const nextMs = awardTimeMs(r.nextAwardTime, ctx.now())
-        if (r.ok && r.coins > 0) {
-          chest.count += 1
-          chest.due = true
-          chest.nextAt = nextMs > ctx.now() ? Math.max(ctx.now() + 60 * 1000, nextMs - 15 * 1000) : ctx.now() + 10 * 60 * 1000
-          earnDelta(r.coins, `宝箱 1105（第 ${chest.count} 次）`, `宝箱到账 +${r.coins}，今日宝箱第 ${chest.count} 次`)
-          notes.push(`宝箱 +${r.coins}`)
-          if (r.max && r.done >= r.max) { chest.exhausted = true; chest.count = r.done }
-        } else if (r.errcode === 50028) {
-          chest.nextAt = nextMs > ctx.now() ? nextMs - 15 * 1000 : ctx.now() + 10 * 60 * 1000
-        } else {
-          if (isStdTempBusy(r.errcode, r.error)) {
-            chest.nextAt = ctx.now() + 15 * 60 * 1000
-          } else {
-            chest.nextAt = ctx.now() + 10 * 60 * 1000
-          }
-          if (r.errcode === 11005) { chest.exhausted = true; chest.retryAt = ctx.now() + STD_COIN_RECHECK_MS }
-          chest.due = false
-          notes.push(`宝箱未领：${r.error || r.errcode}`)
-        }
-        await briefSleep(700)
-      } else if (!chest.due && ctx.now() >= chest.nextAt) {
-        budget -= 1
+
+    const CHEST_BATCH_MAX = 10
+    const RESERVE_AFTER_CHEST = 8 // 给餐补/抽奖/日常任务预留至少 8 次子请求
+    let chestBatchCount = 0
+    let chestInfoChecked = false
+    while (
+      !stoppedByWindow &&
+      !state.chest.exhausted &&
+      state.chest.count < state.chest.max &&
+      left() > RESERVE_AFTER_CHEST &&
+      chestBatchCount < CHEST_BATCH_MAX &&
+      Number(state.earnPauseUntil || 0) <= ctx.now()
+    ) {
+      if (!stillAllowed()) { stoppedByWindow = true; break }
+
+      // 冷却中（nextAt 在未来）：自动批次直接等 nextAt 到点唤醒，不空发请求；手动执行允许查一次平台最新状态
+      if (ctx.now() < state.chest.nextAt) {
+        if (!manual) break
+        if (chestInfoChecked) break
+      }
+
+      // 状态未解锁（!due）或冷却复查：先查一次 /task/info 确认 next_award_time（每批最多查 1 次 info 兜底）
+      if ((!state.chest.due || ctx.now() < state.chest.nextAt) && left() > RESERVE_AFTER_CHEST) {
+        if (chestInfoChecked) break
+        chestInfoChecked = true
         const info = await stdCoinRequest(ctx, '/task/info', { params: { taskid: String(STD_COIN_CHEST_TASKID), source: '5' } })
-        chest.nextAt = ctx.now() + 10 * 60 * 1000
         if (okBody(info)) {
           const stt = (info.data && info.data.state) || {}
           const done = Number(stt.done_count || 0) || 0
           const max = Number(stt.max_done_count || 50) || 50
-          chest.count = done
-          chest.max = max
-          const nextMs = awardTimeMs(stt.next_award_time, ctx.now())
+          state.chest.count = done
+          state.chest.max = max
           if (done >= max) {
-            chest.exhausted = true
-          } else if (nextMs > ctx.now() + 20000) {
-            chest.nextAt = Math.max(ctx.now() + 60 * 1000, nextMs - 15 * 1000)
-            chest.due = true
-          } else if (budget >= 1 && Number(state.earnPauseUntil || 0) <= ctx.now()) {
-            budget -= 1
-            const r = await coinSubmit(ctx, STD_COIN_CHEST_TASKID)
-            const nextSubmitMs = awardTimeMs(r.nextAwardTime, ctx.now())
-            if (r.ok && r.coins > 0) {
-              chest.count += 1
-              chest.due = true
-              chest.nextAt = nextSubmitMs > ctx.now() ? Math.max(ctx.now() + 60 * 1000, nextSubmitMs - 15 * 1000) : ctx.now() + 10 * 60 * 1000
-              earnDelta(r.coins, `宝箱 1105（第 ${chest.count} 次）`, `宝箱到账 +${r.coins}`)
-              notes.push(`宝箱 +${r.coins}`)
-            } else {
-              chest.due = false
-              chest.nextAt = ctx.now() + 10 * 60 * 1000
+            state.chest.exhausted = true
+            break
+          }
+          const nextMs = awardTimeMs(stt.next_award_time, ctx.now())
+          if (nextMs > ctx.now() + 15000) {
+            state.chest.due = false
+            state.chest.nextAt = Math.max(ctx.now() + 30 * 1000, nextMs - 10 * 1000)
+            await briefSleep(600)
+            break // 仍在平台冷却期，等 nextAt 到点唤醒
+          }
+          state.chest.due = true
+          state.chest.nextAt = ctx.now()
+        } else {
+          state.chest.due = false
+          state.chest.nextAt = ctx.now() + 15 * 60 * 1000
+          if (isGlobalRateLimit(errCode(info), errText(info))) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+          await briefSleep(600)
+          break
+        }
+      }
+
+      if (state.chest.due && ctx.now() >= state.chest.nextAt && left() > RESERVE_AFTER_CHEST) {
+        if (!stillAllowed()) { stoppedByWindow = true; break }
+        const r = await coinSubmit(ctx, STD_COIN_CHEST_TASKID)
+        chestBatchCount += 1
+        if (r.ok && r.coins > 0) {
+          state.chest.due = true
+          state.chest.count = Math.max(state.chest.count + 1, Number(r.done) || 0) // 只增不减防滞后回退，下一轮只读列表再精确对齐
+          if (r.max > 0) state.chest.max = r.max
+          if (r.max > 0 && state.chest.count >= r.max) {
+            state.chest.exhausted = true
+            state.chest.nextAt = 0
+          }
+          earnDelta(r.coins, `宝箱 1105（第 ${state.chest.count} 次）`, `宝箱到账 +${r.coins}，今日宝箱第 ${state.chest.count} 次`)
+          notes.push(`宝箱 +${r.coins}`)
+          const nextMs = awardTimeMs(r.nextAwardTime, ctx.now())
+          if (!state.chest.exhausted && nextMs > ctx.now() + 15000) {
+            // 平台明确给出下一次冷却时间：精确到冷却点唤醒，不原地等待
+            state.chest.nextAt = Math.max(ctx.now() + 30 * 1000, nextMs - 10 * 1000)
+            await briefSleep(700)
+            break
+          }
+          state.chest.nextAt = ctx.now() // 无冷却：紧接下一个真实间隔后继续领
+        } else {
+          // 未发币不判死：写 15 分钟单任务复检点，由下次只读列表对齐
+          state.chest.due = false
+          state.chest.nextAt = ctx.now() + STD_COIN_RECHECK_MS
+          if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+          notes.push(`宝箱暂未领（${r.error || r.errcode}），稍后复检`)
+          await briefSleep(600)
+          break
+        }
+        await briefSleep(800)
+      } else {
+        break
+      }
+    }
+    if (!state.chest.exhausted && state.chest.count < state.chest.max && left() <= RESERVE_AFTER_CHEST && !stoppedByWindow) {
+      budgetHit = true // 本波预算留给其它任务，宝箱剩余额度排到下次唤醒
+    }
+
+    // 3) 餐补 1108：未满 4 餐才查；手动执行不受 meals.nextAt 软间隔限制
+    if (!state.meals.exhausted && state.meals.ids.length < MEAL_MAX && (manual || ctx.now() >= state.meals.nextAt) && left() >= 2 && !stoppedByWindow) {
+      if (!stillAllowed()) stoppedByWindow = true
+      else {
+        const info = await stdCoinRequest(ctx, '/task/info', { params: { taskid: String(STD_COIN_MEAL_TASKID), source: '5' } })
+        state.meals.nextAt = ctx.now() + 15 * 60 * 1000
+        state.meals.lastOpenMealPending = false
+        if (okBody(info)) {
+          const list = Array.isArray(info.data && info.data.state && info.data.state.meals) ? info.data.state.meals : []
+          for (const m of list) {
+            if (Number(m.state) === 1 && !state.meals.ids.includes(Number(m.id))) state.meals.ids.push(Number(m.id))
+          }
+          const allMealsClaimed = list.length >= MEAL_MAX && list.every((m) => Number(m.state) === 1)
+          if (allMealsClaimed || state.meals.ids.length >= MEAL_MAX) {
+            state.meals.exhausted = true
+            state.meals.lastOpenMealPending = false
+          } else {
+            const target = list.find((m) => Number(m.state) === 0 && !state.meals.ids.includes(Number(m.id)))
+            if (target && left() >= 1 && Number(state.earnPauseUntil || 0) <= ctx.now() && stillAllowed()) {
+              const r = await coinSubmit(ctx, STD_COIN_MEAL_TASKID, { mealId: target.id })
+              const mName = target.name || `餐补 ${target.id}`
+              if (r.ok && r.coins > 0) {
+                if (!state.meals.ids.includes(Number(target.id))) state.meals.ids.push(Number(target.id))
+                earnDelta(r.coins, `吃饭补贴 ${mName}`, `吃饭补贴「${mName}」到账 +${r.coins}（今日已领 ${state.meals.ids.length}/4 餐）`)
+                notes.push(`餐补 +${r.coins}`)
+                if (state.meals.ids.length >= MEAL_MAX) state.meals.exhausted = true
+              } else {
+                // 已发起过 submit 但失败：清 pending 防原地死磕，由 meals.nextAt（15 分钟）复检
+                state.meals.nextAt = ctx.now() + 15 * 60 * 1000
+                if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+                notes.push(`餐补暂未领（${r.error || r.errcode}）`)
+              }
+            } else if (target && left() < 1) {
+              state.meals.lastOpenMealPending = true // 纯预算不足未提交，保留待下批优先处理
+              budgetHit = true
             }
           }
-        } else if (isStdTempBusy(errCode(info), errText(info))) {
-          chest.nextAt = ctx.now() + 15 * 60 * 1000
+        } else if (isGlobalRateLimit(errCode(info), errText(info))) {
+          state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
         }
         await briefSleep(700)
       }
     }
 
-
-    // 3) 餐补 1108：合并平台已领餐食，21 点宵夜到点自动领（23 点后由全局闸门拦截）
-    if (budget >= 2 && ctx.now() >= state.meals.nextAt) {
-      budget -= 1
-      const info = await stdCoinRequest(ctx, '/task/info', { params: { taskid: String(STD_COIN_MEAL_TASKID), source: '5' } })
-      state.meals.nextAt = ctx.now() + 15 * 60 * 1000
-      state.meals.lastOpenMealPending = false
-      if (okBody(info)) {
-        const list = Array.isArray(info.data && info.data.state && info.data.state.meals) ? info.data.state.meals : []
-        for (const m of list) {
-          if (Number(m.state) === 1 && !state.meals.ids.includes(Number(m.id))) state.meals.ids.push(Number(m.id))
-        }
-        const target = list.find((m) => Number(m.state) === 0 && !state.meals.ids.includes(Number(m.id)))
-        state.meals.lastOpenMealPending = Boolean(target && Number(state.earnPauseUntil || 0) <= ctx.now())
-        if (target && budget >= 1 && Number(state.earnPauseUntil || 0) <= ctx.now()) {
-          budget -= 1
-          const r = await coinSubmit(ctx, STD_COIN_MEAL_TASKID, { mealId: target.id })
-          const mName = target.name || `餐补 ${target.id}`
-          if (r.ok && r.coins > 0) {
-            state.meals.ids.push(Number(target.id))
-            state.meals.lastOpenMealPending = false
-            earnDelta(r.coins, `吃饭补贴 ${mName}`, `吃饭补贴「${mName}」到账 +${r.coins}（今日已领 ${state.meals.ids.length}/4 餐）`)
-            notes.push(`餐补 +${r.coins}`)
-          } else if (isStdTempBusy(r.errcode, r.error)) {
-            state.earnPauseUntil = ctx.now() + 15 * 60 * 1000
-            state.meals.nextAt = ctx.now() + 15 * 60 * 1000
-          } else {
-            state.meals.nextAt = ctx.now() + 10 * 60 * 1000
-          }
-        }
-      } else if (isStdTempBusy(errCode(info), errText(info))) {
-        state.meals.nextAt = ctx.now() + 20 * 60 * 1000
-      }
-      await briefSleep(700)
-    }
-
-    // 4) 抽奖 1107：先只读查 /lottery/info 剩余抽奖次数/可抽状态与平台 done/max，未满才抽并提交
+    // 4) 抽奖 1107：只读 /lottery/info + 平台 done/max 确认未满才 exchange + submit
     const lotState = platTasks[1107]
-    if (lotState && lotState.done < lotState.max && budget >= 2 && Number(state.earnPauseUntil || 0) <= ctx.now() && Number(state.taskRetryAt[1107] || 0) <= ctx.now()) {
-      budget -= 1
+    const lotRetryOk = manual || progressedIds.has(1107) || Number(state.taskRetryAt[1107] || 0) <= ctx.now()
+    if (!stoppedByWindow && lotState && lotState.done < lotState.max && lotRetryOk && left() >= 3 && Number(state.earnPauseUntil || 0) <= ctx.now()) {
       let canDraw = true
       try {
         const li = await stdCoinRequest(ctx, '/lottery/info', { params: { source: '5' } })
-        // 若平台下发剩余抽奖次数 chances 且明确为 0，则先走 exchange 尝试兑换广告抽奖机会；done>=max 直接跳过
         const stt = (li && li.data && li.data.state) || {}
-        if (Number(stt.done_count || 0) >= Number(stt.max_done_count || 10)) canDraw = false
+        const lDone = Number(stt.done_count || 0)
+        const lMax = Number(stt.max_done_count || 10)
+        if (lMax > 0 && lDone >= lMax) canDraw = false
       } catch {}
-      if (canDraw && budget >= 1) {
-        budget -= 1
+      if (canDraw && left() >= 2 && stillAllowed()) {
         const ex = await stdCoinRequest(ctx, '/lottery/exchange', { params: { source: '5' }, body: { way: 'ad' } })
         if (okBody(ex)) {
-          if (budget >= 1) {
-            budget -= 1
+          if (left() >= 1 && stillAllowed()) {
             const r = await coinSubmit(ctx, 1107)
             if (r.ok && r.coins > 0) {
               state.taskCounts[1107] = Number(state.taskCounts[1107] || 0) + 1
+              if (platTasks[1107]) {
+                platTasks[1107].done += 1
+                state.taskPlatDone[1107] = platTasks[1107].done
+              }
+              delete state.taskRetryAt[1107]
               earnDelta(r.coins, `抽奖活动（+${r.coins}）`, `抽奖入账 +${r.coins} 金币`)
               notes.push(`抽奖 +${r.coins}`)
             } else {
               state.taskRetryAt[1107] = ctx.now() + STD_COIN_RECHECK_MS
+              if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
             }
           }
-        } else if (isStdTempBusy(errCode(ex), errText(ex))) {
-          state.earnPauseUntil = ctx.now() + 15 * 60 * 1000
-          state.taskRetryAt[1107] = ctx.now() + 15 * 60 * 1000
         } else {
           state.taskRetryAt[1107] = ctx.now() + STD_COIN_RECHECK_MS
+          if (isGlobalRateLimit(errCode(ex), errText(ex))) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
         }
         await briefSleep(700)
       }
     }
 
-    // 5) 白名单日常赚币任务（端到端核验）：平台 done < max 的任务在本批内持续领到上限/平台不发币为止
-    let hasUnfinishedNow = false
-    for (const task of VERIFIED_TASKS) {
-      if (Number(state.earnPauseUntil || 0) > ctx.now()) break
+    // 5) 白名单日常任务：平台 done < max 即允许尝试（不看 isShow，防隐藏任务漏领）；单任务失败只退避自身。
+    // 防饿死排序：45 次数多（上限 50）、单次收益小，放到最后吃剩余预算；1123（实测单次 1000 金币）等高价值小次数任务优先跑，
+    // 避免 45 一直成功不退避、每轮把预算吃光导致 1123/2103/1139 长期排不上被跳过。
+    let rateLimitedAll = false
+    const priorityRank = (id) => (id === 45 ? 100 : VERIFIED_TASK_IDS.indexOf(id))
+    // 组 0（最优先）：软退避刚到期或平台进度刚增长的任务（先清到期欠账，承诺退避到点必复检）；
+    // 组 1：今日还没尝试过的任务（小次数高价值在前、45 在后）；组 2：其它按最久未尝试优先
+    const groupOf = (id) => {
+      const retry = Number(state.taskRetryAt[id] || 0)
+      if (progressedIds.has(id) || (retry > 0 && retry <= ctx.now())) return 0
+      return Number(state.taskLastTryAt[id] || 0) === 0 ? 1 : 2
+    }
+    const orderedTasks = [...VERIFIED_TASKS].sort((a, b) => {
+      const ga = groupOf(a.id)
+      const gb = groupOf(b.id)
+      if (ga !== gb) return ga - gb
+      const la = Number(state.taskLastTryAt[a.id] || 0)
+      const lb = Number(state.taskLastTryAt[b.id] || 0)
+      if (la !== lb) return la - lb
+      return priorityRank(a.id) - priorityRank(b.id)
+    })
+    for (const task of orderedTasks) {
+      if (stoppedByWindow || rateLimitedAll) break
+      if (Number(state.earnPauseUntil || 0) > ctx.now()) { budgetHit = true; break }
       const taskid = task.id
       const pst = platTasks[taskid]
-      if (!pst || pst.isShow === false) continue
-      if (pst.done >= pst.max) {
+      if (!pst) continue // 平台未下发该任务不盲撞
+      const effectiveMax = Number(pst.max) > 0 ? Number(pst.max) : Number(pst.done) + 1 // 平台 max 字段缺失(<=0)时允许试 1 次，绝不因字段异常漏币
+      if (Number(pst.max) > 0 && pst.done >= effectiveMax) {
         delete state.taskRetryAt[taskid]
         continue
       }
-      // 非整点新检测的普通批次中，未到退避点的任务不重复撞；到点（整点检测）时若平台 done<max 允许再试一次
-      const inHourlyCheck = source !== 'manual' && prev && prev.phase === 'done'
-      if (!inHourlyCheck && Number(state.taskRetryAt[taskid] || 0) > ctx.now()) continue
+      // 平台进度刚有增长（用户 App 新做的次数）或手动执行：无视软退避立即领取
+      const bypassSoftRetry = manual || progressedIds.has(taskid)
+      if (!bypassSoftRetry && Number(state.taskRetryAt[taskid] || 0) > ctx.now()) continue
 
       let attempts = 0
       const maxAttemptsPerTask = taskid === 45 ? 25 : 8
-      while (pst.done < pst.max && attempts < maxAttemptsPerTask) {
-        if (budget < 1 || Number(state.earnPauseUntil || 0) > ctx.now()) {
-          if (pst.done < pst.max) hasUnfinishedNow = true // 还有可做的但因预算耗尽没做完，保持 running 下轮继续
-          break
-        }
-        budget -= 1
+      while (pst.done < effectiveMax && attempts < maxAttemptsPerTask) {
+        if (!stillAllowed()) { stoppedByWindow = true; break }
+        if (Number(state.earnPauseUntil || 0) > ctx.now()) { budgetHit = true; break }
+        if (left() < 1) { budgetHit = true; break } // 还有可做次数但预算耗尽 -> 保持未完成，下批优先续跑
+
         attempts += 1
+        state.taskLastTryAt[taskid] = ctx.now()
         const r = await coinSubmit(ctx, taskid)
         const name = STD_COIN_TASK_NAMES[taskid] || `任务 ${taskid}`
         if (r.ok && r.coins > 0) {
@@ -679,71 +861,75 @@ export async function runStdCoinStep({
           earnDelta(r.coins, `${name}（+${r.coins}）`, `${name} 入账 +${r.coins} 金币`)
           notes.push(`${name} +${r.coins}`)
           delete state.taskRetryAt[taskid]
-          if (r.done > pst.done && r.max) {
-            pst.done = r.done
-            pst.max = r.max || pst.max
-          } else {
-            pst.done += 1
-          }
+          if (r.done > pst.done) pst.done = r.done
+          else pst.done += 1
+          state.taskPlatDone[taskid] = pst.done
+          if (r.max > pst.max) pst.max = r.max
         } else {
-          // 未发币：视为本轮已处理过此任务（不阻塞整批完成），15 分钟退避仅作保护，后续整点统一检测
+          // 不凭猜测错误码判满：只写 15 分钟单任务软退避，不污染其它任务
           state.taskRetryAt[taskid] = ctx.now() + STD_COIN_RECHECK_MS
-          if (isStdTempBusy(r.errcode, r.error)) {
-            notes.push(`${name} 平台繁忙，本轮先到这，整点再检测`)
-            break
+          if (isGlobalRateLimit(r.errcode, r.error)) {
+            state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+            notes.push(`${name} 触发平台限频，全局限频冷却 10 分钟后恢复`)
+            rateLimitedAll = true
+          } else {
+            notes.push(`${name} 暂未发币（${r.error || r.errcode}），15 分钟后复检该任务`)
           }
-          notes.push(`${name} 暂未发币（${r.error || r.errcode}）`)
           break
         }
         await briefSleep(1200)
       }
-      // 达到单任务本轮次数上限但平台仍未满 -> 还有剩余可做，保持 running 下轮继续
-      if (pst.done < pst.max && attempts >= maxAttemptsPerTask) hasUnfinishedNow = true
+      // 达到单批上限或预算耗尽但平台仍有剩余次数 -> 交由 computeNextRunAt 安排短间隔续跑
+      if (!stoppedByWindow && !rateLimitedAll && pst.done < effectiveMax && attempts >= maxAttemptsPerTask) budgetHit = true
     }
 
-    // 6) 判定整批是否执行完成：
-    //    - 签到已确认（或处于失败退避等待整点复检）
-    //    - 无预算耗尽导致的未完成可做项
-    //    - 餐补当前没有已开放未领的餐食，宝箱已领满或处于平台冷却中
-    const mealPending = state.meals.lastOpenMealPending === true
-    const allFinished = !hasUnfinishedNow && !mealPending
-    if (allFinished) {
-      state.phase = 'done'
-      state.lastDoneAt = now
-      state.nextCheckAt = nextHourlyCheckAt(now, sm)
-    } else {
+    // 6) 跨窗口刹车：23:10 静默或跨天后立即收尾，不再发任何上游请求（含收尾余额查询）
+    if (stoppedByWindow) {
       state.phase = 'running'
-      state.nextCheckAt = 0
+      state.lastDoneAt = state.lastDoneAt || 0
+      state.nextCheckAt = nextDayStartAt(sm, ctx.now())
+      state.lastRunAt = ctx.now()
+      state.lastBalDelta = balStart != null ? 0 : state.lastBalDelta
+      notes.push(`已到 23:10 静默或跨天边界，剩余任务顺延至明日签到时间（${fmtMinOfDay(sm)}）继续`)
+      state.lastMsg = (notes.length > 3 ? [...notes.slice(0, 2), notes[notes.length - 1]] : notes).join('；')
+      return { state, calls, gained: Math.max(0, state.earnedToday - startEarned), message: state.lastMsg }
     }
-    const nextBjHm = state.nextCheckAt ? fmtHm(state.nextCheckAt) : ''
-    notes.push(state.phase === 'done'
-      ? `本批任务已执行完，将在 ${nextBjHm} 整点检测新任务`
-      : `本批任务尚未执行完，稍后继续做完，做完后整点再检测`)
+
+    // 收尾端到端对账：读取平台真实余额计算单轮真实增量（子请求最多 maxBudget+1 <= 46，远低于平台 50 上限）
+    const balEnd = await fetchBal()
+    if (balEnd != null) {
+      state.balance = balEnd
+      state.lastBalDelta = balStart != null ? (balEnd - balStart) : 0
+    }
+
+    const endNow = ctx.now()
+    const sched = computeNextRunAt(state, sm, endNow, platTasks, {
+      platLoaded: Boolean(platTasks && Object.keys(platTasks).length),
+      budgetHit,
+    })
+    state.phase = sched.allDoneToday ? 'done' : 'running'
+    state.nextCheckAt = sched.nextCheckAt
+    if (sched.allDoneToday) state.lastDoneAt = endNow
+    state.lastRunAt = endNow
+
+    const nextBjHm = fmtHm(state.nextCheckAt)
+    const tail = sched.allDoneToday
+      ? `今日任务已全部领满，明日 ${nextBjHm} 签到时间再启动`
+      : `下次 ${nextBjHm} 自动继续`
+    notes.push(tail)
+    const briefNotes = notes.length > 4 ? [...notes.slice(0, 3), notes[notes.length - 1]] : notes
+    state.lastMsg = briefNotes.length ? briefNotes.join('；') : tail
+    return { state, calls, gained: Math.max(0, state.earnedToday - startEarned), message: state.lastMsg }
   } catch (e) {
     const msg = (e && e.message) || String(e)
-    state.lastMsg = `普通版刷金币请求异常：${/timeout|aborted/i.test(msg) ? '接口超时，稍后自动重试' : msg}`
-    pushRound(state, ctx.now(), '普通版刷金币异常', 0, state.lastMsg, source)
-    state.lastRunAt = now
-    return { state, calls, gained: 0, message: state.lastMsg }
+    const endNow = ctx.now()
+    state.lastMsg = `普通版刷金币请求异常：${/timeout|aborted/i.test(msg) ? '接口超时，15 分钟后重试' : msg}`
+    pushRound(state, endNow, '普通版刷金币异常', 0, state.lastMsg, source)
+    state.lastRunAt = endNow
+    state.phase = 'running'
+    // 异常不判死任务，给一个 15 分钟后的复检点，下轮仍先走只读平台列表核实
+    state.nextCheckAt = fitToWindow(endNow + STD_COIN_RECHECK_MS, sm, endNow)
+    return { state, calls, gained: Math.max(0, state.earnedToday - startEarned), message: state.lastMsg }
   }
-
-  // 收尾端到端对账：再次读取平台真实金币余额，核对本轮真实余额增量
-  budget -= 1
-  const balEnd = await fetchBal()
-  if (balEnd != null) {
-    state.balance = balEnd
-    state.lastBalDelta = balStart != null ? (balEnd - balStart) : 0
-  }
-
-  // 计算下一次复检时刻（任一待重试任务最早的 taskRetryAt，或下一轮 5 分钟推进）
-  let nextCheckAt = ctx.now() + 10 * 60 * 1000
-  for (const k of Object.keys(state.taskRetryAt)) {
-    const t = Number(state.taskRetryAt[k]) || 0
-    if (t > ctx.now() && t < nextCheckAt) nextCheckAt = t
-  }
-  const balNote = state.lastBalDelta ? `，平台余额实增 ${state.lastBalDelta > 0 ? '+' : ''}${state.lastBalDelta}` : ''
-  const briefNotes = notes.length > 3 ? [...notes.slice(0, 2), notes[notes.length - 1]] : notes
-  state.lastMsg = briefNotes.length ? briefNotes.join('；') : '已完成本轮检查'
-  state.lastRunAt = now
-  return { state, calls, gained: Math.max(0, state.earnedToday - startEarned), message: state.lastMsg }
 }
+
