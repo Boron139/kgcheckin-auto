@@ -159,7 +159,7 @@ export function stdCoinWindowAllowed(nowMs = Date.now(), startMin = STD_COIN_DEF
   return minNow >= sm && minNow < 23 * 60
 }
 
-export function normalizeStdCoin(prev, today, startMin = STD_COIN_DEFAULT_START_MIN) {
+export function normalizeStdCoin(prev, today, startMin = null) {
   const raw = prev && typeof prev === 'object' ? prev : {}
   const sm = sanitizeStartMin(startMin != null ? startMin : raw.startMin)
   const sameDay = !raw.date || raw.date === today
