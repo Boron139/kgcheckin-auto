@@ -2390,6 +2390,18 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
           <button class="admCoinBtn" id="acctCoinRun" type="button">立即执行一步</button>
         </div>
       </div>
+      <div class="admCoinBox" id="acctStdCoinBox" style="margin-top:10px">
+        <div class="admCoinHead">
+          <span class="admCoinTitle">普通版刷金币 <span class="admCoinBadge off" id="stdCoinBadge">未开启</span></span>
+          <span id="stdCoinUpdated" style="font-size:10px;color:var(--faint)"></span>
+        </div>
+        <div class="admCoinMain"><b id="stdCoinBalance">—</b><small id="stdCoinGain"></small></div>
+        <div class="admCoinMeta" id="stdCoinProgress">酷狗普通版 App 金币：每日签到 + 宝箱 1105 + 吃饭补贴 + 日常赚币任务（只赚金币、攒金币）</div>
+        <div id="stdCoinLog" style="margin-top:6px;font-size:11px;color:var(--muted,var(--faint));line-height:1.5;max-height:72px;overflow:auto"></div>
+        <div class="admCoinBtns" style="margin-top:8px">
+          <button class="admCoinBtn" id="stdCoinToggle" type="button">开启普通版刷金币</button>
+          <button class="admCoinBtn" id="stdCoinRun" type="button">立即刷一步</button>
+        </div>
       <p class="admAcctNote">补签立即生效；账号之后仍会按原签到时间自动领取。</p>
     </div>
   </div>
@@ -4080,6 +4092,103 @@ function renderAccountSheet() {
   $('acctSheetVip').textContent = a.vipExpiry ? String(a.vipExpiry).slice(0, 16) : '未知';
   $('acctSheetLast').textContent = m.ck && m.ck.lastAt ? fmtBJT(m.ck.lastAt) : (a.lastCheckin || '—');
   renderAccountCoin(a);
+  renderStdCoin(a);
+}
+
+/* ================= 普通版刷金币（酷狗普通版 App 金币，纯刷金币，只攒金币） ================= */
+
+let stdCoinBusy = false;
+
+function renderStdCoin(a) {
+  if (!$('stdCoinBadge')) return;
+  const c = (a && a.stdCoin && typeof a.stdCoin === 'object') ? a.stdCoin : null;
+  const on = Boolean(a && a.stdCoinEnabled);
+  const badge = $('stdCoinBadge');
+  badge.textContent = on ? '已开启' : '未开启';
+  badge.classList.toggle('off', !on);
+
+  const bal = c && c.balance != null ? Number(c.balance) : null;
+  $('stdCoinBalance').textContent = bal === null ? '—' : bal.toLocaleString('zh-CN') + ' 金币';
+  $('stdCoinGain').textContent = c && c.earnedToday > 0 ? `今日 +${Number(c.earnedToday).toLocaleString('zh-CN')}` : '';
+
+  const prog = $('stdCoinProgress');
+  if (c && (c.lastMsg || c.chestCount || c.mealCount || c.signonTried)) {
+    const parts = [];
+    parts.push(c.signonTried ? '签到已领' : '签到待领');
+    parts.push(`宝箱 ${c.chestCount || 0} 次`);
+    parts.push(`餐补 ${c.mealCount || 0}/${c.mealMax || 4} 餐`);
+    if (c.loginExpired) parts.push('登录已过期，需重新扫码');
+    prog.textContent = parts.join(' · ') + (c.lastMsg ? '｜' + c.lastMsg : '');
+  } else {
+    prog.textContent = on
+      ? '已开启，每 10 分钟左右自动推进一轮（签到、宝箱、餐补、日常任务）。'
+      : '酷狗普通版 App 金币：每日签到 + 宝箱 1105 + 吃饭补贴 + 日常赚币任务（只赚金币、攒金币）';
+  }
+  prog.classList.toggle('admCoinErr', Boolean(c && c.loginExpired));
+  $('stdCoinUpdated').textContent = c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt) : '';
+
+  const logBox = $('stdCoinLog');
+  if (logBox) {
+    const rows = (c && Array.isArray(c.rounds) && c.rounds.length) ? c.rounds.slice(0, 4) : [];
+    logBox.textContent = rows.map((r) => `${r.delta > 0 ? '+' + r.delta : '·'} ${r.label}`).join('  ｜  ');
+  }
+
+  const btnT = $('stdCoinToggle');
+  btnT.textContent = on ? '关闭普通版刷金币' : '开启普通版刷金币';
+  btnT.classList.toggle('on', on);
+  btnT.disabled = stdCoinBusy;
+  const btnR = $('stdCoinRun');
+  btnR.textContent = stdCoinBusy ? '执行中…' : '立即刷一步';
+  btnR.disabled = stdCoinBusy || !on;
+}
+
+async function toggleStdCoin() {
+  if (role !== 'admin' || !acctSheetUid || stdCoinBusy) return;
+  const a = acctSheetAccount();
+  if (!a) return;
+  const next = !a.stdCoinEnabled;
+  stdCoinBusy = true;
+  renderAccountSheet();
+  try {
+    const res = await api('/api/std-coin/config', {
+      method: 'POST',
+      body: JSON.stringify({ userid: String(a.userid), enabled: next, runNow: next }),
+    });
+    a.stdCoinEnabled = Boolean(res.stdCoinEnabled);
+    if (res.stdCoin) a.stdCoin = res.stdCoin;
+    await loadAccounts({ silent: true });
+    render();
+    toast(next ? '已开启普通版刷金币' : '已关闭普通版刷金币');
+  } catch (e) {
+    if (String(e.message) !== 'unauthorized') toast('操作失败：' + (e.message || '网络错误'), true);
+  } finally {
+    stdCoinBusy = false;
+    renderAccountSheet();
+  }
+}
+
+async function runStdCoinOnce() {
+  if (role !== 'admin' || !acctSheetUid || stdCoinBusy) return;
+  const a = acctSheetAccount();
+  if (!a) return;
+  stdCoinBusy = true;
+  renderAccountSheet();
+  try {
+    const res = await api('/api/std-coin/run', {
+      method: 'POST',
+      body: JSON.stringify({ userid: String(a.userid) }),
+    });
+    if (res.stdCoin) a.stdCoin = res.stdCoin;
+    await loadAccounts({ silent: true });
+    render();
+    const c = res.stdCoin || {};
+    toast(`普通版已刷一步 · 今日 +${Number(c.earnedToday || 0)} 金币`);
+  } catch (e) {
+    if (String(e.message) !== 'unauthorized') toast('执行失败：' + (e.message || '网络错误'), true);
+  } finally {
+    stdCoinBusy = false;
+    renderAccountSheet();
+  }
 }
 
 /* ================= 金币任务（标准版 / 激进版，仅管理员可见） ================= */
@@ -5775,6 +5884,8 @@ $('acctCoinModes').addEventListener('click', (e) => {
 });
 $('acctCoinToggle').addEventListener('click', toggleAccountCoin);
 $('acctCoinRun').addEventListener('click', runAccountCoin);
+$('stdCoinToggle').addEventListener('click', toggleStdCoin);
+$('stdCoinRun').addEventListener('click', runStdCoinOnce);
 $('userCoinRun').addEventListener('click', () => {
   const target = userCoinAccount();
   if (target) runUserCoin(String(target.userid));

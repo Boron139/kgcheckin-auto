@@ -39,6 +39,12 @@ import { createQrKey, checkQrKey, getMyUserInfo, getGradeInfo, pickAvatar } from
 import { listenSong, claimVip, vipDetail, refreshLoginToken, checkAccount } from './signin.js'
 import { coinStep, coinDue, emptyCoinState } from './coin.js'
 import { aggressiveCoinStep, emptyAggressiveState, AG_MAX_DOUBLE } from './coin-aggressive.js'
+import {
+  stdCoinEnabledFor,
+  publicStdCoinState,
+  stdCoinDue,
+  runStdCoinStep,
+} from './std-coin.js'
 
 /** 一次性扫码凭证（只用于「加入签到」，里面才有 token） */
 const SESSION_TTL = 600
@@ -52,7 +58,7 @@ const COOKIE_NAME = 'kg_sess'
  * 例：2026-12-14-a。页面会拿它和本机记住的版本对比，不一致就带 ?v= 重新加载一次，
  * 这样即使浏览器缓存了旧页面，也会自动切到新版。
  */
-const APP_VERSION = '2026-12-26-i'
+const APP_VERSION = '2027-01-01-a'
 /** 单 IP 每天最多扫码验证次数（防刷会话，不影响正常用户） */
 const CLAIM_DAILY_LIMIT = 20
 
@@ -566,7 +572,7 @@ function sessionKey(id) {
 const RELOGIN_RE = /token\s*过期|账号不存在|登录失效|登录凭证已失效|凭证已失效|invalid\s*token/i
 
 /** 账号元数据里只有管理员该看到的字段（谁加的、认领记录），发给扫码用户前剥掉 */
-const ADMIN_ONLY_FIELDS = ['addedBy', 'lastClaimAt', 'claims']
+const ADMIN_ONLY_FIELDS = ['addedBy', 'lastClaimAt', 'claims', 'stdCoin']
 /** 任何情况下都不下发给浏览器的字段：token 密文与加密元数据 */
 const SECRET_FIELDS = ['tokenEnc', 'tokenRefreshedAt']
 
@@ -645,6 +651,8 @@ function stripAdminFields(account, env) {
   out.coinEnabled = coinEnabledFor(env, account)
   out.coinMode = coinModeFor(env, account)
   out.coin = publicCoinState(account.coin, out.coinMode)
+  out.stdCoinEnabled = stdCoinEnabledFor(env, account)
+  out.stdCoin = publicStdCoinState(account.stdCoin, out.stdCoinEnabled)
   return out
 }
 
@@ -2063,6 +2071,47 @@ function publicAnnouncement(a) {
   }
 }
 
+const STD_COIN_BUDGET_DEFAULT = 12
+
+async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_DEFAULT, source = 'cron' } = {}) {
+  const list = (state && state.accounts || []).filter((a) =>
+    (!only || String(a.userid) === String(only)) && (only ? true : stdCoinEnabledFor(env, a))
+  )
+  const today = cnDate()
+  const now = Date.now()
+  let processed = 0
+  let calls = 0
+  let gained = 0
+  let lastState = null
+  for (const acc of list) {
+    if (processed >= 1) break
+    if (!only && !stdCoinDue(acc, now)) continue
+    const token = await openToken(env, acc.tokenEnc)
+    if (!token) {
+      const st = publicStdCoinState({ ...(acc.stdCoin || {}), lastMsg: '缺少登录凭证，请先重新扫码' }, true)
+      await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: st } }])
+      continue
+    }
+    const r = await runStdCoinStep({
+      prev: acc.stdCoin,
+      token,
+      userid: String(acc.userid),
+      today,
+      now: Date.now(),
+      maxCalls: Math.max(4, budget),
+      source,
+    })
+    lastState = r.state
+    const used = Number(r.calls) || 0
+    calls += used
+    gained += Number(r.gained) || 0
+    await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: r.state } }])
+    processed += 1
+    if (only) break
+  }
+  return { processed, calls, gained, state: lastState }
+}
+
 export default {
   /**
    * Cron Trigger 入口：每分钟触发，但按待处理账号数做门控（见 shouldRunCronNow）。
@@ -2086,6 +2135,7 @@ export default {
         let state = null
         let lockHeld = false
         let vipCalls = 0
+        let coinCalls = 0
         let vipGated = false
         try {
           state = await readState(env)
@@ -2165,6 +2215,7 @@ export default {
                     : Math.min(COIN_BUDGET_DEFAULT, Math.max(8, Number(env.COIN_BUDGET) || COIN_BUDGET_DEFAULT))
                   // 最多同时推进 2 个金币账号；预算按目标数公平分摊，标准版不会一次吃光把激进版饿住。
                   const cr = await runCoinTick(env, state, { today, now, budget, limit: 2 })
+                  coinCalls = Number(cr.calls) || 0
                   if (cr.processed > 0) {
                     const coinInfo = { processed: cr.processed, calls: cr.calls, gained: cr.gained }
                     if (work) work.coin = coinInfo
@@ -2183,6 +2234,48 @@ export default {
             kind: 'sys',
             level: 'err',
             text: `金币任务出错：${(e && e.message) || e}`,
+          }).catch(() => {})
+        }
+        // 普通版刷金币（新增模块，仅赚金币）：每 5 分钟边界检查一次，
+        // 给 VIP 与概念版金币让路后子请求预算充足才推进，单跳最多 1 个到点账号。
+        try {
+          const minuteNow = Number.isFinite(Number(event && event.scheduledTime))
+            ? new Date(Number(event.scheduledTime)).getUTCMinutes()
+            : bjMinutes() % 60
+          if (state && !failure && minuteNow % 5 === 0) {
+            const nowMs = Date.now()
+            const dueList = state.accounts.filter((a) => stdCoinEnabledFor(env, a) && stdCoinDue(a, nowMs))
+            const remain = 46 - vipCalls - coinCalls - 4
+            if (dueList.length && remain >= 6) {
+              let stdLockHeld = false
+              let stdLock = null
+              let canRunStd = false
+              if (lockHeld) {
+                canRunStd = true
+              } else {
+                stdLock = await acquireCronLock(env, CRON_LOCK_TTL)
+                if (stdLock) { canRunStd = true; stdLockHeld = true }
+              }
+              if (canRunStd) {
+                try {
+                  try { state = await readState(env) } catch {}
+                  const sr = await runStdCoinTick(env, state, { budget: Math.min(STD_COIN_BUDGET_DEFAULT, remain) })
+                  if (sr.processed > 0) {
+                    const info = { processed: sr.processed, calls: sr.calls, gained: sr.gained }
+                    if (work) work.stdCoin = info
+                    else work = { at, ok: true, ticked: 0, calls: sr.calls, claimed: 0, stdCoin: info }
+                  }
+                } finally {
+                  if (stdLockHeld) await releaseCronLock(env, stdLock)
+                }
+              }
+            }
+          }
+        } catch (e) {
+          await appendLog(env, {
+            kind: 'sys',
+            level: 'err',
+            text: `普通版刷金币出错：${(e && e.message) || e}`,
           }).catch(() => {})
         }
         // 非工作分钟且没有金币推进：保持旧行为直接结束，不读 / 不写小时心跳。
@@ -3076,6 +3169,105 @@ export default {
       }
 
       /* ---------- 手动签到 / 补签（管理员任意账号；扫码用户只能操作自己验证过的账号） ---------- */
+      if (path === '/api/std-coin/status') {
+        const me = await whoami(request, env)
+        if (!me.role) return bad('请先登录', 401)
+        const url = new URL(request.url)
+        let userid = String(url.searchParams.get('userid') || '').trim()
+        if (me.role !== 'admin') {
+          const mine = (me.session && me.session.userids) || []
+          if (!userid) userid = mine[mine.length - 1] || ''
+          if (!userid || !mine.includes(userid)) return bad('无权查看该账号', 403)
+        }
+        if (!userid) return bad('缺少 userid')
+        const state = await readState(env)
+        const acc = state.accounts.find((a) => String(a.userid) === userid)
+        if (!acc) return bad('该账号不在列表中', 404)
+        const enabled = stdCoinEnabledFor(env, acc)
+        return json({ ok: true, userid, stdCoinEnabled: enabled, stdCoin: publicStdCoinState(acc.stdCoin, enabled) })
+      }
+
+      if (path === '/api/std-coin/config') {
+        if (request.method !== 'POST') return bad('method not allowed', 405)
+        const guard = await adminGuard(request, env)
+        if (!guard.admin) return bad(guard.locked ? `口令错误次数过多，请 ${Math.ceil(guard.locked / 60)} 分钟后再试` : '无管理员权限', guard.locked ? 429 : 401)
+        const body = await request.json().catch(() => ({}))
+        const userid = String((body && body.userid) || '').trim()
+        if (!userid) return bad('缺少 userid')
+        const enabled = Boolean(body.enabled)
+        const state = await readState(env)
+        const acc = state.accounts.find((a) => String(a.userid) === userid)
+        if (!acc) return bad('该账号不在列表中', 404)
+        await applyAccountPatches(env, [{ userid, patch: { stdCoinEnabled: enabled } }])
+        await appendLog(env, {
+          kind: 'cfg',
+          level: 'ok',
+          text: `${enabled ? '开启' : '关闭'}普通版刷金币：${acc.nickname || userid}`,
+          meta: { userid, stdCoinEnabled: enabled },
+        })
+        let tick = null
+        if (enabled && body.runNow) {
+          try {
+            const fresh = await readState(env)
+            tick = await runStdCoinTick(env, fresh, { only: userid, budget: STD_COIN_BUDGET_DEFAULT, source: 'manual' })
+          } catch (e) {
+            tick = { error: (e && e.message) || '执行失败' }
+          }
+        }
+        const after = (await readState(env)).accounts.find((a) => String(a.userid) === userid) || acc
+        return json({
+          ok: true,
+          userid,
+          stdCoinEnabled: enabled,
+          stdCoin: publicStdCoinState(after.stdCoin, enabled),
+          tick,
+        })
+      }
+
+      if (path === '/api/std-coin/run') {
+        if (request.method !== 'POST') return bad('method not allowed', 405)
+        const me = await whoami(request, env)
+        if (!me.role) return bad('请先登录', 401)
+        const body = await request.json().catch(() => ({}))
+        let userid = String((body && body.userid) || '').trim()
+        if (me.role !== 'admin') {
+          const mine = (me.session && me.session.userids) || []
+          if (!userid) {
+            const last = String((me.session && me.session.last) || '')
+            userid = mine.includes(last) ? last : (mine[mine.length - 1] || '')
+          }
+          if (!userid || !mine.includes(userid)) return bad('无权操作该账号', 403)
+        }
+        if (!userid) return bad('缺少 userid')
+        const state = await readState(env)
+        const acc = state.accounts.find((a) => String(a.userid) === userid)
+        if (!acc) return bad('该账号不在列表中', 404)
+        if (!stdCoinEnabledFor(env, acc)) {
+          return bad(me.role === 'admin' ? '请先开启该账号的普通版刷金币' : '该账号暂未开启普通版刷金币', 400)
+        }
+        if (me.role !== 'admin') {
+          const lastRun = Number(acc.stdCoin && acc.stdCoin.lastRunAt) || 0
+          if (lastRun && Date.now() - lastRun < 10000) {
+            return json({
+              ok: true,
+              cooldown: true,
+              stdCoinEnabled: true,
+              stdCoin: publicStdCoinState(acc.stdCoin, true),
+            })
+          }
+        }
+        const t = await runStdCoinTick(env, state, { only: userid, budget: STD_COIN_BUDGET_DEFAULT, source: 'manual' })
+        const fresh = await readState(env)
+        const nowAcc = fresh.accounts.find((a) => String(a.userid) === userid) || acc
+        return json({
+          ok: true,
+          userid,
+          stdCoinEnabled: true,
+          stdCoin: publicStdCoinState(nowAcc.stdCoin, true),
+          tick: t,
+        })
+      }
+
       if (path === '/api/resign') {
         if (request.method !== 'POST') return bad('method not allowed', 405)
         const me = await whoami(request, env)
@@ -3400,6 +3592,7 @@ export default {
           ...a,
           coinEnabled: coinEnabledFor(env, a),
           coinMode: coinModeFor(env, a),
+          stdCoinEnabled: stdCoinEnabledFor(env, a),
         }))
         if (me.role !== 'admin') {
           const mine = new Set(me.session.userids)
