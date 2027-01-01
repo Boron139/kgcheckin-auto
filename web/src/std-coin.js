@@ -168,7 +168,7 @@ export function stdCoinWindowAllowed(nowMs = Date.now(), startMin = STD_COIN_DEF
 }
 
 /** 把候选唤醒时间收敛到允许窗口：落入 23:10–24:00 或早于签到时间时顺延到下一个签到开始时刻 */
-function fitToWindow(targetMs, sm, baseMs) {
+export function fitToWindow(targetMs, sm, baseMs) {
   let t = Math.max(Number(targetMs) || 0, Number(baseMs) + 45 * 1000)
   if (sm >= STD_COIN_REST_START_MIN) return t // 签到时间本身落在静默段：保持状态由窗口闸门拦截
   for (let i = 0; i < 3; i += 1) {

@@ -4183,7 +4183,9 @@ function renderStdCoin(a) {
       : '酷狗普通版 App 金币：每日签到 + 宝箱 + 餐补 + 日常赚币任务（只赚金币、攒金币）';
   }
   prog.classList.toggle('admCoinErr', Boolean(c && c.loginExpired));
-  $('stdCoinUpdated').textContent = nextHm ? `下次 ${isNextTomorrow ? '明日 ' : ''}${nextHm}` : (c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt).slice(0, 5) : '');
+  $('stdCoinUpdated').textContent = on
+    ? (nextHm ? `下次 ${isNextTomorrow ? '明日 ' : ''}${nextHm}` : (c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt).slice(0, 5) : ''))
+    : '自动任务未开启';
 
   const logBox = $('stdCoinLog');
   if (logBox) {

@@ -44,6 +44,7 @@ import {
   publicStdCoinState,
   normalizeStdCoin,
   stdCoinDue,
+  fitToWindow,
   runStdCoinStep,
 } from './std-coin.js'
 
@@ -59,7 +60,7 @@ const COOKIE_NAME = 'kg_sess'
  * 例：2026-12-14-a。页面会拿它和本机记住的版本对比，不一致就带 ?v= 重新加载一次，
  * 这样即使浏览器缓存了旧页面，也会自动切到新版。
  */
-const APP_VERSION = '2027-01-01-k'
+const APP_VERSION = '2027-01-01-m'
 /** 单 IP 每天最多扫码验证次数（防刷会话，不影响正常用户） */
 const CLAIM_DAILY_LIMIT = 20
 
@@ -2161,7 +2162,8 @@ async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_
         st.lastMsg = '缺少登录凭证，请先重新扫码'
         st.lastRunAt = Date.now()
         st.phase = 'running'
-        st.nextCheckAt = Date.now() + 15 * 60 * 1000
+        // 必须过窗口收敛：23:00–23:09 加 15 分钟会落进 23:10 静默段导致到点不执行却整晚显示假的下次时间
+        st.nextCheckAt = fitToWindow(Date.now() + 15 * 60 * 1000, sm, Date.now())
         await patchStdCoinWithRetry(env, acc.userid, st)
         processed += 1
         lastState = st
@@ -2321,12 +2323,21 @@ export default {
         // 下一分钟的 VIP 签到 / 概念版金币 Cron 卡在抢锁门外），只依赖 stdcoin:run:<uid> 账号锁防重入。
         try {
           const nowMs = Date.now()
-          if (state && !failure) {
-            const dueList = state.accounts.filter((a) => stdCoinEnabledFor(env, a) && stdCoinDue(a, nowMs, startMinutes(a, today)))
+          // 独立于 VIP 块的 failure：同跳 VIP 偶发异常不应连坐跳过已到点的普通版刷币；state 异常时重读一次兜底
+          let stdState = !failure && state ? state : null
+          if (!stdState) {
+            try {
+              const freshState = await readState(env)
+              assertStateWritable(freshState)
+              stdState = freshState
+            } catch { stdState = null }
+          }
+          if (stdState) {
+            const dueList = stdState.accounts.filter((a) => stdCoinEnabledFor(env, a) && stdCoinDue(a, nowMs, startMinutes(a, today)))
             const remain = 44 - vipCalls - coinCalls
             if (dueList.length && remain >= 10) {
-              try { state = await readState(env) } catch {}
-              const sr = await runStdCoinTick(env, state, { budget: Math.min(STD_COIN_BUDGET_DEFAULT, remain) })
+              try { stdState = await readState(env) } catch {}
+              const sr = await runStdCoinTick(env, stdState, { budget: Math.min(STD_COIN_BUDGET_DEFAULT, remain) })
               if (sr.processed > 0) {
                 const info = { processed: sr.processed, calls: sr.calls, gained: sr.gained }
                 if (work) work.stdCoin = info

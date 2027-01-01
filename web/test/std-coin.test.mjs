@@ -885,3 +885,28 @@ test('三次复盘展示与 HTML 结构防回归：chestMax 下发、日志 labe
   assert.equal(block.includes('acquireCronLock') || block.includes('releaseCronLock'), false, '普通版刷币调度块不得调用全局 cron:lock 锁')
   assert.equal(src.includes('patchStdCoinWithRetry(env, acc.userid'), true, '刷币结果写库必须走带重试的兜底函数')
 })
+
+test('继续复盘修复：token 缺失退避过窗口收敛（23:00 后加15分钟不落入静默期）、不受 VIP failure 连坐、关开关不显示下次', async () => {
+  const { fitToWindow } = await import('../src/std-coin.js')
+  // 北京时间 2027-01-01 23:02（UTC 15:02）
+  const t2302 = Date.UTC(2027, 0, 1, 15, 2, 0)
+  const retry2302 = fitToWindow(t2302 + 15 * 60 * 1000, 5, t2302)
+  assert.equal(retry2302, nextDayStartAt(5, t2302), '23:02 的 15 分钟后是 23:17 静默期，必须顺延到次日 00:05 签到开始时间')
+  assert.equal(stdCoinWindowAllowed(retry2302, 5), true, '收敛后的唤醒时间必须位于允许执行窗口内')
+
+  // 北京时间 22:50 的 15 分钟后是 23:05（仍在允许窗口内），不应被提前或推迟到明天
+  const t2250 = Date.UTC(2027, 0, 1, 14, 50, 0)
+  const retry2250 = fitToWindow(t2250 + 15 * 60 * 1000, 5, t2250)
+  assert.equal(retry2250, t2250 + 15 * 60 * 1000, '23:05 仍在允许执行窗口内，应保持精确唤醒时间')
+
+  const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8')
+  assert.ok(src.includes('st.nextCheckAt = fitToWindow('), 'token 缺失写回的 nextCheckAt 必须经过 fitToWindow')
+  const b0 = src.indexOf('// 普通版刷金币（仅管理员开启）：事件驱动精确唤醒')
+  const b1 = src.indexOf('// 非工作分钟且没有金币推进', b0)
+  const block = src.slice(b0, b1)
+  assert.equal(/if\s*\(\s*state\s*&&\s*!failure\s*\)/.test(block), false, '普通版调度块不得再以 !failure 作为前置执行条件连坐跳过')
+
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
+  const uIdx = html.indexOf("$('stdCoinUpdated').textContent =")
+  assert.ok(html.slice(uIdx, uIdx + 260).includes('on'), '右上角下次执行时间显示必须判断开关 on 状态')
+})
