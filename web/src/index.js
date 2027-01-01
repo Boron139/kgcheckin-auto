@@ -651,8 +651,8 @@ function stripAdminFields(account, env) {
   out.coinEnabled = coinEnabledFor(env, account)
   out.coinMode = coinModeFor(env, account)
   out.coin = publicCoinState(account.coin, out.coinMode)
-  out.stdCoinEnabled = stdCoinEnabledFor(env, account)
-  out.stdCoin = publicStdCoinState(account.stdCoin, out.stdCoinEnabled)
+  // 普通版刷金币为个人专属功能，不向访客下发开关与状态
+  out.stdCoinEnabled = false
   return out
 }
 
@@ -3174,13 +3174,9 @@ export default {
       if (path === '/api/std-coin/status') {
         const me = await whoami(request, env)
         if (!me.role) return bad('请先登录', 401)
+        if (me.role !== 'admin') return bad('普通版刷金币仅限管理员使用', 403)
         const url = new URL(request.url)
-        let userid = String(url.searchParams.get('userid') || '').trim()
-        if (me.role !== 'admin') {
-          const mine = (me.session && me.session.userids) || []
-          if (!userid) userid = mine[mine.length - 1] || ''
-          if (!userid || !mine.includes(userid)) return bad('无权查看该账号', 403)
-        }
+        const userid = String(url.searchParams.get('userid') || '').trim()
         if (!userid) return bad('缺少 userid')
         const state = await readState(env)
         const acc = state.accounts.find((a) => String(a.userid) === userid)
@@ -3191,19 +3187,12 @@ export default {
 
       if (path === '/api/std-coin/config') {
         if (request.method !== 'POST') return bad('method not allowed', 405)
-        // 管理员可操作任意账号；扫码访客只能开关自己验证过的账号（与 /run、/status 一致）
+        // 个人使用：普通版刷金币开关仅管理员可操作，访客一律 403
         const me = await whoami(request, env)
         if (!me.role) return bad('请先登录', 401)
+        if (me.role !== 'admin') return bad('普通版刷金币仅限管理员开启或关闭', 403)
         const body = await request.json().catch(() => ({}))
-        let userid = String((body && body.userid) || '').trim()
-        if (me.role !== 'admin') {
-          const mine = (me.session && me.session.userids) || []
-          if (!userid) {
-            const last = String((me.session && me.session.last) || '')
-            userid = mine.includes(last) ? last : (mine[mine.length - 1] || '')
-          }
-          if (!userid || !mine.includes(userid)) return bad('无权操作该账号', 403)
-        }
+        const userid = String((body && body.userid) || '').trim()
         if (!userid) return bad('缺少 userid')
         const enabled = Boolean(body.enabled)
         const state = await readState(env)
@@ -3213,12 +3202,11 @@ export default {
         await appendLog(env, {
           kind: 'cfg',
           level: 'ok',
-          text: `${me.role === 'admin' ? '管理员' : '用户'}${enabled ? '开启' : '关闭'}普通版刷金币：${acc.nickname || userid}`,
-          meta: { userid, stdCoinEnabled: enabled, by: me.role },
+          text: `管理员${enabled ? '开启' : '关闭'}普通版刷金币：${acc.nickname || userid}`,
+          meta: { userid, stdCoinEnabled: enabled, by: 'admin' },
         })
         let tick = null
-        // 仅管理员可在开启时立即执行；访客手动执行走 /api/std-coin/run（带 10 秒冷却与请求预算）
-        if (enabled && body.runNow && me.role === 'admin') {
+        if (enabled && body.runNow) {
           try {
             const fresh = await readState(env)
             tick = await runStdCoinTick(env, fresh, { only: userid, budget: STD_COIN_BUDGET_DEFAULT, source: 'manual' })
@@ -3244,33 +3232,15 @@ export default {
         if (request.method !== 'POST') return bad('method not allowed', 405)
         const me = await whoami(request, env)
         if (!me.role) return bad('请先登录', 401)
+        if (me.role !== 'admin') return bad('普通版刷金币仅限管理员执行', 403)
         const body = await request.json().catch(() => ({}))
-        let userid = String((body && body.userid) || '').trim()
-        if (me.role !== 'admin') {
-          const mine = (me.session && me.session.userids) || []
-          if (!userid) {
-            const last = String((me.session && me.session.last) || '')
-            userid = mine.includes(last) ? last : (mine[mine.length - 1] || '')
-          }
-          if (!userid || !mine.includes(userid)) return bad('无权操作该账号', 403)
-        }
+        const userid = String((body && body.userid) || '').trim()
         if (!userid) return bad('缺少 userid')
         const state = await readState(env)
         const acc = state.accounts.find((a) => String(a.userid) === userid)
         if (!acc) return bad('该账号不在列表中', 404)
         if (!stdCoinEnabledFor(env, acc)) {
-          return bad(me.role === 'admin' ? '请先开启该账号的普通版刷金币' : '该账号暂未开启普通版刷金币', 400)
-        }
-        if (me.role !== 'admin') {
-          const lastRun = Number(acc.stdCoin && acc.stdCoin.lastRunAt) || 0
-          if (lastRun && Date.now() - lastRun < 10000) {
-            return json({
-              ok: true,
-              cooldown: true,
-              stdCoinEnabled: true,
-              stdCoin: publicStdCoinState(acc.stdCoin, true),
-            })
-          }
+          return bad('请先开启该账号的普通版刷金币', 400)
         }
         const t = await runStdCoinTick(env, state, { only: userid, budget: STD_COIN_BUDGET_DEFAULT, source: 'manual' })
         const fresh = await readState(env)

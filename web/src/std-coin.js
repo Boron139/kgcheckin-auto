@@ -121,6 +121,7 @@ const VERIFIED_TASK_IDS = [45, 1123, 2103, 1139, 1175, 9, 1160]
 const VERIFIED_TASKS = VERIFIED_TASK_IDS.map((id) => ({ id, lottery: false }))
 
 export const STD_COIN_DEFAULT_START_MIN = 0 // 与仓库原生 DEFAULT_START = '00:00' 一致
+export const STD_COIN_REST_START_MIN = 23 * 60 + 10 // 北京时间 23:10 起进入静默，23:00–23:09 仍允许检测
 
 export function sanitizeStartMin(v) {
   const n = Number(v)
@@ -134,7 +135,7 @@ function fmtMinOfDay(m) {
   return String(Math.floor(x / 60)).padStart(2, '0') + ':' + String(x % 60).padStart(2, '0')
 }
 
-/** 计算下一整点检测时间：例如 6:42 完成 -> 7:00；若落在 23:00 静默期或签到开始时间前，则顺延至下一个签到开始时刻 */
+/** 计算下一整点检测时间：例如 6:42 完成 -> 7:00；若下一整点落在 23:10–24:00 静默期或签到开始时间前，则顺延至下一个签到开始时刻（22:30 完成仍落在 23:00 整点检测） */
 export function nextHourlyCheckAt(nowMs, startMin = STD_COIN_DEFAULT_START_MIN) {
   const sm = sanitizeStartMin(startMin)
   const shifted = Number(nowMs) + 8 * 3600 * 1000
@@ -142,7 +143,7 @@ export function nextHourlyCheckAt(nowMs, startMin = STD_COIN_DEFAULT_START_MIN) 
   const nextShifted = (Math.floor(shifted / 3600000) + 1) * 3600000
   const nb = new Date(nextShifted)
   const nextMinOfDay = nb.getUTCHours() * 60 + nb.getUTCMinutes()
-  if (nextMinOfDay >= 23 * 60 || nextMinOfDay < sm) {
+  if (nextMinOfDay >= STD_COIN_REST_START_MIN || nextMinOfDay < sm) {
     const todayMidnightShifted = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 0, 0, 0, 0)
     let target = todayMidnightShifted + sm * 60000
     while (target <= shifted) target += 24 * 3600 * 1000
@@ -151,12 +152,12 @@ export function nextHourlyCheckAt(nowMs, startMin = STD_COIN_DEFAULT_START_MIN) 
   return nextShifted - 8 * 3600 * 1000
 }
 
-/** 是否在允许执行的时间窗口内：今日签到开始时刻起（含）至北京时间 23:00（不含） */
+/** 是否在允许执行的时间窗口内：今日签到开始时刻起（含）至北京时间 23:10（不含） */
 export function stdCoinWindowAllowed(nowMs = Date.now(), startMin = STD_COIN_DEFAULT_START_MIN) {
   const sm = sanitizeStartMin(startMin)
   const d = new Date(Number(nowMs) + 8 * 3600 * 1000)
   const minNow = d.getUTCHours() * 60 + d.getUTCMinutes()
-  return minNow >= sm && minNow < 23 * 60
+  return minNow >= sm && minNow < STD_COIN_REST_START_MIN
 }
 
 export function normalizeStdCoin(prev, today, startMin = null) {
@@ -239,17 +240,17 @@ export function publicStdCoinState(s, enabled = false) {
   }
 }
 
-/** 北京时间 23:00–24:00 静默保护窗口：不执行任何新任务，避免影响次日任务刷新 */
+/** 北京时间 23:10–24:00 静默保护窗口：23:00–23:09 不静默，23:10 起不执行任何新任务 */
 export function stdCoinRestWindow(nowMs = Date.now()) {
-  const bjHour = new Date(Number(nowMs) + 8 * 3600 * 1000).getUTCHours()
-  return bjHour >= 23
+  const d = new Date(Number(nowMs) + 8 * 3600 * 1000)
+  return d.getUTCHours() * 60 + d.getUTCMinutes() >= STD_COIN_REST_START_MIN
 }
 
 /** 定时调度判定：
- *  - 未到 hourStart 或 23:00 静默期 -> 不执行；
+ *  - 未到签到开始时间或处于 23:10–24:00 静默期 -> 不执行；
  *  - 跨天 -> 进入新的一天执行；
  *  - phase === 'running'（上批任务未执行完） -> 距上次推进满 3 分钟即可继续做完（不按整点触发新检测）；
- *  - phase === 'done'（已全部执行完） -> 必须到达 nextCheckAt（下一整点，或次日 hourStart 整点）才做整点检测。
+ *  - phase === 'done'（已全部执行完） -> 必须到达 nextCheckAt（下一整点，或次日签到开始时刻）才做整点检测。
  */
 export function stdCoinDue(acc, nowMs = Date.now(), startMin = null) {
   const s = (acc && acc.stdCoin) || {}
@@ -366,7 +367,7 @@ function submitBody(userid, taskid, nowMs, { showCoins = 0, mealId = null, extra
  *  3. 每笔提交必须 awards.coins > 0 才入账，空成功（coins=0）不计收益；
  *  4. 收尾再拉一次 /user/info 对账平台真实余额增量（lastBalDelta），杜绝虚假记账；
  *  5. 未做完/暂失败任务 15 分钟后重新检测（复检优先走只读列表，有新额度立刻续领），不等第二天；
- *  6. 北京时间 23:00–24:00 一律不执行任何新任务。
+ *  6. 北京时间 23:10–24:00 一律不执行任何新任务（23:00–23:09 允许继续检测）。
  */
 export async function runStdCoinStep({
   prev,
@@ -385,7 +386,7 @@ export async function runStdCoinStep({
   state.startMin = sm
   if (!stdCoinWindowAllowed(now, sm)) {
     const msg = stdCoinRestWindow(now)
-      ? `23:00–24:00 静默保护时段：不执行新任务，明日签到时间（${fmtMinOfDay(sm)}）开始后恢复`
+      ? `23:10–24:00 静默保护时段：不执行新任务，明日签到时间（${fmtMinOfDay(sm)}）开始后恢复`
       : `未到今日签到开始时间（${fmtMinOfDay(sm)}，跟随每日签到时间设置），暂不执行金币任务`
     state.lastMsg = msg
     state.lastRunAt = now

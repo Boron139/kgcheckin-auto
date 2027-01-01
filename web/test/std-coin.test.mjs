@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import worker, { __test } from '../src/index.js'
 import { MockD1 } from './mock-d1.mjs'
-import { normalizeStdCoin, publicStdCoinState, stdCoinDue, runStdCoinStep, STD_COIN_CHEST_TASKID, STD_COIN_MEAL_TASKID, STD_COIN_RECHECK_MS, stdCoinRestWindow } from '../src/std-coin.js'
+import { normalizeStdCoin, publicStdCoinState, stdCoinDue, runStdCoinStep, nextHourlyCheckAt, stdCoinWindowAllowed, STD_COIN_CHEST_TASKID, STD_COIN_MEAL_TASKID, STD_COIN_RECHECK_MS, stdCoinRestWindow } from '../src/std-coin.js'
 
 class MemKV {
   constructor(init = {}) { this.map = new Map(Object.entries(init)) }
@@ -176,7 +176,7 @@ test('接口权限与开关：未授权拒绝、管理员开关落库、未开�
   }
 })
 
-test('访客可自行开启本人账号的普通版刷金币，但不能操作他人账号，且开启时不自动执行', async () => {
+test('普通版刷金币仅限管理员：访客开启/关闭/手动执行/查状态均 403 且零上游请求', async () => {
   const env = makeEnv()
   const tokenEnc = await __test.sealToken(env, 'std-token-abc')
   await __test.mutateAccounts(env, (s) => ({
@@ -203,41 +203,44 @@ test('访客可自行开启本人账号的普通版刷金币，但不能操作�
   const origFetch = globalThis.fetch
   globalThis.fetch = mockFetchFactory(urls)
   try {
-    // 访客开启本人账号，即使带 runNow 也不应在配置接口里立即执行（走带冷却的 /run）
+    // 个人使用：访客即使操作本人已验证账号，开启/关闭/手动执行/查状态也一律 403
     const cfg = await worker.fetch(makeReq('/api/std-coin/config', {
       method: 'POST',
       body: { userid: 'u100', enabled: true, runNow: true },
       headers: cookie,
     }), env)
-    assert.equal(cfg.status, 200)
-    const data = await cfg.json()
-    assert.equal(data.stdCoinEnabled, true)
-    assert.equal(data.requestedEnabled, true)
-    assert.equal(data.forced, false)
-    assert.equal(data.tick, null, '访客开启不应触发立即执行')
-    assert.equal(urls.length, 0, '访客开启配置不应请求酷狗上游')
+    assert.equal(cfg.status, 403)
+    assert.equal((await cfg.json()).ok, false)
 
-    // 访客可读取本人账号状态
-    const st = await worker.fetch(makeReq('/api/std-coin/status?userid=u100', { headers: cookie }), env)
-    assert.equal(st.status, 200)
-    assert.equal((await st.json()).stdCoinEnabled, true)
-
-    // 访客尝试操作未验证的他人账号：403
-    const deny = await worker.fetch(makeReq('/api/std-coin/config', {
-      method: 'POST',
-      body: { userid: 'u200', enabled: false },
-      headers: cookie,
+    const run = await worker.fetch(makeReq('/api/std-coin/run', {
+      method: 'POST', body: { userid: 'u100' }, headers: cookie,
     }), env)
-    assert.equal(deny.status, 403)
+    assert.equal(run.status, 403)
 
-    // 不传 userid 时默认操作 last（u100），可正常关闭
+    const st = await worker.fetch(makeReq('/api/std-coin/status?userid=u100', { headers: cookie }), env)
+    assert.equal(st.status, 403)
+
     const off = await worker.fetch(makeReq('/api/std-coin/config', {
       method: 'POST',
       body: { enabled: false },
       headers: cookie,
     }), env)
-    assert.equal(off.status, 200)
-    assert.equal((await off.json()).stdCoinEnabled, false)
+    assert.equal(off.status, 403)
+
+    // 数据库里的开关未被访客改动
+    const adminSt = await (await worker.fetch(makeReq('/api/std-coin/status?userid=u100', { headers: { 'X-Auth': env.ADMIN_TOKEN } }), env)).json()
+    assert.equal(adminSt.stdCoinEnabled, false)
+    assert.equal(urls.length, 0, `访客被拒刷币请求不得触发任何酷狗上游请求：${JSON.stringify(urls)}`)
+
+    // 访客账号列表不再下发普通版刷金币详情，开关固定为 false
+    const listRes = await worker.fetch(makeReq('/api/accounts', { headers: cookie }), env)
+    if (listRes.status === 200) {
+      const listData = await listRes.json()
+      for (const a of (listData.accounts || [])) {
+        assert.equal('stdCoin' in a, false, '访客列表不应包含 stdCoin 详情')
+        assert.equal(a.stdCoinEnabled, false)
+      }
+    }
   } finally {
     globalThis.fetch = origFetch
   }
@@ -408,22 +411,34 @@ test('同步平台已领餐食与宝箱真实次数，避免显示 1/4 实际已
   assert.ok(res.state.meals.ids.length >= 3)
 })
 
-test('23:00–24:00 静默保护：不执行任何新任务，次日 0 点后自动恢复', async () => {
-  // 北京时间 23:30 = UTC 15:30
-  const now23 = Date.UTC(2027, 0, 1, 15, 30, 0)
-  assert.equal(stdCoinRestWindow(now23), true)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 - 30 * 60000 } }, now23), false)
-  const urls = []
-  const res = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now: now23, maxCalls: 24, fetchImpl: mockFetchFactory(urls), sleepImpl: async () => {} })
-  assert.equal(urls.length, 0, '23 点后禁止发出任何上游请求')
+test('23:10–24:00 静默保护：23:00–23:09 允许检测，23:10 起零请求，次日按签到时间恢复', async () => {
+  // 北京时间 23:05 = UTC 15:05：仍在允许窗口内，可继续检测
+  const now2305 = Date.UTC(2027, 0, 1, 15, 5, 0)
+  assert.equal(stdCoinRestWindow(now2305), false)
+  assert.equal(stdCoinWindowAllowed(now2305), true)
+  const urls2305 = []
+  const r2305 = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now: now2305, maxCalls: 24, fetchImpl: mockFetchFactory(urls2305), sleepImpl: async () => {} })
+  assert.ok(urls2305.length > 0, '23:00–23:09 允许正常发起只读核验/检测请求')
+
+  // 北京时间 23:10 = UTC 15:10：正式进入静默，0 上游请求
+  const now2310 = Date.UTC(2027, 0, 1, 15, 10, 0)
+  assert.equal(stdCoinRestWindow(now2310), true)
+  assert.equal(stdCoinWindowAllowed(now2310), false)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now2305 - 30 * 60000 } }, now2310), false)
+  const urls2310 = []
+  const res = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now: now2310, maxCalls: 24, fetchImpl: mockFetchFactory(urls2310), sleepImpl: async () => {} })
+  assert.equal(urls2310.length, 0, '23:10 后禁止发出任何上游请求')
   assert.equal(res.gained, 0)
-  assert.ok(res.message.includes('23:00'))
+  assert.ok(res.message.includes('23:10'))
+
+  // 北京时间 23:30 也处于静默
+  assert.equal(stdCoinRestWindow(Date.UTC(2027, 0, 1, 15, 30, 0)), true)
 
   // 次日 00:05 北京 = UTC 前一日 16:05：仍在签到开始时间(5点)之前，不执行
   const nowNext = Date.UTC(2027, 0, 1, 16, 5, 0)
   assert.equal(stdCoinRestWindow(nowNext), false)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 } }, nowNext), true) // 默认签到时间00:00，0点后已到签到时间
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 } }, nowNext, 300), false) // 若签到时间设为5:00，则00:05仍不执行
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now2310 } }, nowNext), true) // 默认签到时间00:00，0点后已到签到时间
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now2310 } }, nowNext, 300), false) // 若签到时间设为5:00，则00:05仍不执行
   // 次日 05:00 北京 = UTC 前一日 21:00：到签到开始时间恢复执行
   const now5am = Date.UTC(2027, 0, 1, 21, 0, 0)
   assert.equal(stdCoinDue({ stdCoin: { lastRunAt: nowNext, phase: 'done', nextCheckAt: now5am } }, now5am), true)
@@ -462,7 +477,7 @@ test('整点调度规则复刻：5点签到前不跑；6点没做完继续做完
   assert.equal(stdCoinDue({ stdCoin: r642.state }, t700, 300), true, '7:00 整点触发检测')
 })
 
-test('跨 23 点顺延：22:30 完成本批 -> 下一检测点顺延到次日 5:00（跳过 23:00 静默）', async () => {
+test('跨 23 点规则：22:30 完成仍在 23:00 整点检测；23:05 完成则顺延到次日签到时间（跳过 23:10–24:00）', async () => {
   const t2230 = Date.UTC(2027, 0, 1, 14, 30, 0) // 22:30 北京
   const r = await runStdCoinStep({
     prev: { signonTried: true },
@@ -471,8 +486,15 @@ test('跨 23 点顺延：22:30 完成本批 -> 下一检测点顺延到次日 5:
     sleepImpl: async () => {},
   })
   assert.equal(r.state.phase, 'done')
+  const next2300 = Date.UTC(2027, 0, 1, 15, 0, 0) // 当天 23:00 北京
+  assert.equal(r.state.nextCheckAt, next2300, '22:30 做完后下一个整点 23:00 不在静默期，应在 23:00 检测')
+  assert.equal(stdCoinDue({ stdCoin: r.state }, next2300, 300), true, '23:00 整点允许触发检测')
+
+  // 23:05 完成本批，下一整点已是次日 00:00，顺延至次日签到开始时刻 05:00
+  const t2305 = Date.UTC(2027, 0, 1, 15, 5, 0)
   const next5am = Date.UTC(2027, 0, 1, 21, 0, 0) // 次日 05:00 北京
-  assert.equal(r.state.nextCheckAt, next5am, '22:30 做完后下一个整点23点在静默期，应顺延到次日5:00')
+  assert.equal(nextHourlyCheckAt(t2305, 300), next5am, '23:05 完成后应跳过静默期顺延到次日 05:00')
+  assert.equal(nextHourlyCheckAt(t2305, 5), Date.UTC(2027, 0, 1, 16, 5, 0), '默认签到 00:05 时顺延到次日 00:05')
 })
 
 test('源码审计：src 与前端不存在现金提现接口、流水线模块或微信提现绑定', () => {
