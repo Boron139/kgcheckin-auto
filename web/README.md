@@ -104,7 +104,7 @@ Cron 每分钟触发，代码按待处理账号数门控：待处理 ≤16 个�
 - **任务范围（端到端核验）**：先读 `/task/sign_state` 与 `/system/infos` 对齐真实进度，平台 `done>=max` 一律不提交。自动白名单：`45`（平台上限不写死）、`1123`、`2103`、`1139`、`1175`、`9`、`1160`，加核心固定项（签到、`1105` 宝箱日上限 50、`1108` 餐补日上限 4、`1107` 抽奖）。其余需 App 内真实行为或外部跳转的任务只读同步不盲目提交；`50053`（签名过期）与 `50048`（参数错误）不当成已做满。
 - **功能边界**：不调用任何提现 / 兑换接口，不绑定微信 openid，不跑会员兑换（`2238` 等）；金币只读取与累积。
 - **开关与存储**：账号记录 `stdCoinEnabled`（默认 `false`）与 `stdCoin` 状态对象（`startMin / phase / nextCheckAt / balance / earnedToday / lastBalDelta / signon / chest / meals / taskCounts / taskRetryAt / roundLog / lastRunAt / lastMsg / loginExpired` 等），无需新增 D1 列或表。`[vars] STD_COIN_USERIDS` 语义为名单内强制开启（非权限限制）。
-- **调度**：`runStdCoinTick` 每跳最多处理 1 个账号（`lastRunAt` 最久优先）、`STD_COIN_BUDGET_DEFAULT=30`（受本跳 VIP/概念版让路后剩余预算约束）；开始时间复用 `startMinutes(acc, today)`。`running` 距 `lastRunAt` 满 3 分钟续跑，`done` 到 `nextCheckAt`（下一整点）再检测；23:10–24:00 静默（`stdCoinRestWindow`）。
+- **调度（事件驱动，不按整点检测）**：`runStdCoinTick` 每跳最多处理 1 个到点账号（`lastRunAt` 最久优先）、带 `stdcoin:run:<uid>` 账号锁互斥、`STD_COIN_BUDGET_DEFAULT=30`（受本跳 VIP/概念版让路后剩余预算约束）；开始时间复用 `startMinutes(acc, today)`。唤醒时间 `nextCheckAt` 精确取宝箱冷却结束、15 分钟复检、餐补检查或预算续跑的最早事件点，不对齐整点；仅平台确认全部满额才 `done` 睡到次日 `startMin`。23:10–24:00 静默（写请求前实时检查跨点即刹车）。
 - **接口权限（仅管理员）**：`GET /api/std-coin/status?userid=`、`POST /api/std-coin/config {userid, enabled, runNow?}`、`POST /api/std-coin/run {userid}` 全部仅管理员可用；未登录 `401`，访客一律 `403`。`config` 返回实际生效的 `stdCoinEnabled` 及 `requestedEnabled / forced`（`STD_COIN_USERIDS` 强制开启时 `forced=true`）。仅管理端账号详情弹窗提供入口，访客列表不返回 `stdCoin` 详情。
 
 ### 每个账号的签到时间（`checkinAt` / `checkinWindow`）
