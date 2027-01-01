@@ -3189,10 +3189,19 @@ export default {
 
       if (path === '/api/std-coin/config') {
         if (request.method !== 'POST') return bad('method not allowed', 405)
-        const guard = await adminGuard(request, env)
-        if (!guard.admin) return bad(guard.locked ? `口令错误次数过多，请 ${Math.ceil(guard.locked / 60)} 分钟后再试` : '无管理员权限', guard.locked ? 429 : 401)
+        // 管理员可操作任意账号；扫码访客只能开关自己验证过的账号（与 /run、/status 一致）
+        const me = await whoami(request, env)
+        if (!me.role) return bad('请先登录', 401)
         const body = await request.json().catch(() => ({}))
-        const userid = String((body && body.userid) || '').trim()
+        let userid = String((body && body.userid) || '').trim()
+        if (me.role !== 'admin') {
+          const mine = (me.session && me.session.userids) || []
+          if (!userid) {
+            const last = String((me.session && me.session.last) || '')
+            userid = mine.includes(last) ? last : (mine[mine.length - 1] || '')
+          }
+          if (!userid || !mine.includes(userid)) return bad('无权操作该账号', 403)
+        }
         if (!userid) return bad('缺少 userid')
         const enabled = Boolean(body.enabled)
         const state = await readState(env)
@@ -3202,11 +3211,12 @@ export default {
         await appendLog(env, {
           kind: 'cfg',
           level: 'ok',
-          text: `${enabled ? '开启' : '关闭'}普通版刷金币：${acc.nickname || userid}`,
-          meta: { userid, stdCoinEnabled: enabled },
+          text: `${me.role === 'admin' ? '管理员' : '用户'}${enabled ? '开启' : '关闭'}普通版刷金币：${acc.nickname || userid}`,
+          meta: { userid, stdCoinEnabled: enabled, by: me.role },
         })
         let tick = null
-        if (enabled && body.runNow) {
+        // 仅管理员可在开启时立即执行；访客手动执行走 /api/std-coin/run（带 10 秒冷却与请求预算）
+        if (enabled && body.runNow && me.role === 'admin') {
           try {
             const fresh = await readState(env)
             tick = await runStdCoinTick(env, fresh, { only: userid, budget: STD_COIN_BUDGET_DEFAULT, source: 'manual' })
@@ -3215,11 +3225,15 @@ export default {
           }
         }
         const after = (await readState(env)).accounts.find((a) => String(a.userid) === userid) || acc
+        // 白名单 STD_COIN_USERIDS 会强制开启：以实际生效状态返回，便于前端提示无法关闭
+        const effective = stdCoinEnabledFor(env, after)
         return json({
           ok: true,
           userid,
-          stdCoinEnabled: enabled,
-          stdCoin: publicStdCoinState(after.stdCoin, enabled),
+          stdCoinEnabled: effective,
+          requestedEnabled: enabled,
+          forced: effective && !enabled,
+          stdCoin: publicStdCoinState(after.stdCoin, effective),
           tick,
         })
       }

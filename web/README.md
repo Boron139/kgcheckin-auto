@@ -105,7 +105,7 @@ Cron 每分钟触发，代码按待处理账号数门控：待处理 ≤16 个�
 - **功能边界**：不调用任何提现 / 兑换接口，不绑定微信 openid，不跑会员兑换（`2238` 等）；金币只读取与累积。
 - **开关与存储**：账号记录 `stdCoinEnabled`（默认 `false`）与 `stdCoin` 状态对象（`balance / earnedToday / signon / chest / meals / taskCounts / taskDead / taskFails / earnPauseUntil / roundLog / lastRunAt / lastMsg / loginExpired` 等），无需新增 D1 列或表。也可用 `[vars] STD_COIN_USERIDS` 白名单强制开启。
 - **调度**：Cron 中 `runStdCoinTick` 每跳最多处理 1 个账号、`STD_COIN_BUDGET_DEFAULT=12` 次上游请求；`stdCoinDue` 要求距 `lastRunAt` 满 10 分钟，宝箱到点（`chest.due` 且未耗尽）时缩短为 5 分钟；`earnPauseUntil` 风控退避期内不推进。无有效 token 时只写「需重新扫码」状态，不发请求。
-- **接口（仅管理员）**：`GET /api/std-coin/status?userid=`、`POST /api/std-coin/config {userid, enabled}`、`POST /api/std-coin/run {userid}`；管理端账号详情卡片调用，扫码用户端不暴露。
+- **接口权限**：`GET /api/std-coin/status?userid=`、`POST /api/std-coin/config {userid, enabled}`、`POST /api/std-coin/run {userid}`。管理员可操作任意账号（`config` 可带 `runNow` 立即执行）；扫码访客只能操作本人会话 `userids` 内的账号（`config` 缺省取 `last`，`runNow` 被忽略，手动执行走 `/run` 的 10 秒冷却），越权 `403`、未登录 `401`。`config` 返回实际生效的 `stdCoinEnabled` 及 `requestedEnabled / forced`（白名单强制开启时 `forced=true`）。管理端账号详情卡片与访客端首页 /「我的」页均提供入口。
 
 ### 每个账号的签到时间（`checkinAt` / `checkinWindow`）
 
@@ -255,9 +255,9 @@ npx wrangler dev -c wrangler.worker.toml --port 8788 --ip 127.0.0.1
 | GET | `/api/coin/status` | 查询金币状态：管理员任意 `userid`；扫码用户只能查自己会话里的账号（默认当前账号）；返回 `coinEnabled`、`coinMode` 与精简金币状态 |
 | POST | `/api/coin/config` | 金币任务开关与版本选择（仅 admin）：`{userid, enabled, mode?:"standard"|"aggressive", runNow?}`；切换 `mode` 会清空该账号当天进度；返回 `coinEnabled` / `coinMode` / `coin` |
 | POST | `/api/coin/run` | 立即推进该账号金币任务一步：管理员任意账号；扫码用户只能推进自己已开启金币的账号（6 秒冷却；激进版单跳最多 10 次上游请求） |
-| GET | `/api/std-coin/status` | 普通版刷金币状态（仅 admin）：`?userid=`，返回 `stdCoinEnabled` 与精简状态 |
-| POST | `/api/std-coin/config` | 普通版刷金币开关（仅 admin）：`{userid, enabled}`，写 `stdCoinEnabled` |
-| POST | `/api/std-coin/run` | 立即推进普通版刷金币一步（仅 admin）：`{userid}`；10 分钟 / 宝箱 5 分钟间隔，单跳最多 12 次请求 |
+| GET | `/api/std-coin/status` | 普通版刷金币状态：admin 任意账号，访客仅本人会话内账号；`?userid=`，返回 `stdCoinEnabled` 与精简状态 |
+| POST | `/api/std-coin/config` | 普通版刷金币开关：admin 任意账号（可 `runNow`），访客仅本人账号且 `runNow` 忽略；`{userid, enabled}`，写 `stdCoinEnabled`，返回 `requestedEnabled/forced` |
+| POST | `/api/std-coin/run` | 立即推进普通版刷金币一步：admin 任意账号，访客仅本人已开启账号（10 秒冷却）；`{userid}`；10 分钟 / 宝箱 5 分钟间隔，单跳最多 12 次请求 |
 | GET/POST | `/api/guest-config` | 游客配额与总账号上限（仅 admin）；`totalLimit` 默认 300，`0–1000` |
 | GET | `/api/logs` | 运行日志 + 运行概览（仅 admin）：`events[]` + `runtime{}` |
 | GET | `/api/announcements` | 公开读取已发布公告；登录成功后的主页面才拉取，登录页不显示 |

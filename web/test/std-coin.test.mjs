@@ -150,6 +150,73 @@ test('接口权限与开关：未授权拒绝、管理员开关落库、未开�
   }
 })
 
+test('访客可自行开启本人账号的普通版刷金币，但不能操作他人账号，且开启时不自动执行', async () => {
+  const env = makeEnv()
+  const tokenEnc = await __test.sealToken(env, 'std-token-abc')
+  await __test.mutateAccounts(env, (s) => ({
+    ...s,
+    accounts: [
+      { userid: 'u100', nickname: '本人号', addedAt: new Date().toISOString(), tokenEnc, checkin: __test.emptyCheckin(__test.cnDate()) },
+      { userid: 'u200', nickname: '他人号', addedAt: new Date().toISOString(), tokenEnc, checkin: __test.emptyCheckin(__test.cnDate()) },
+    ],
+    source: 'add',
+  }))
+  // 访客会话：只验证过 u100，last 也是 u100
+  const sid = 'visitor-session-1'
+  await env.STATE.put(`gsess:${sid}`, JSON.stringify({
+    id: sid, userids: ['u100'], nicks: { u100: '本人号' }, last: 'u100',
+    exp: Date.now() + 30 * 86400000, createdAt: Date.now(),
+  }))
+  const cookie = { Cookie: `kg_sess=${sid}` }
+
+  // 未登录：401
+  const anon = await worker.fetch(makeReq('/api/std-coin/config', { method: 'POST', body: { userid: 'u100', enabled: true } }), env)
+  assert.equal(anon.status, 401)
+
+  const urls = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = mockFetchFactory(urls)
+  try {
+    // 访客开启本人账号，即使带 runNow 也不应在配置接口里立即执行（走带冷却的 /run）
+    const cfg = await worker.fetch(makeReq('/api/std-coin/config', {
+      method: 'POST',
+      body: { userid: 'u100', enabled: true, runNow: true },
+      headers: cookie,
+    }), env)
+    assert.equal(cfg.status, 200)
+    const data = await cfg.json()
+    assert.equal(data.stdCoinEnabled, true)
+    assert.equal(data.requestedEnabled, true)
+    assert.equal(data.forced, false)
+    assert.equal(data.tick, null, '访客开启不应触发立即执行')
+    assert.equal(urls.length, 0, '访客开启配置不应请求酷狗上游')
+
+    // 访客可读取本人账号状态
+    const st = await worker.fetch(makeReq('/api/std-coin/status?userid=u100', { headers: cookie }), env)
+    assert.equal(st.status, 200)
+    assert.equal((await st.json()).stdCoinEnabled, true)
+
+    // 访客尝试操作未验证的他人账号：403
+    const deny = await worker.fetch(makeReq('/api/std-coin/config', {
+      method: 'POST',
+      body: { userid: 'u200', enabled: false },
+      headers: cookie,
+    }), env)
+    assert.equal(deny.status, 403)
+
+    // 不传 userid 时默认操作 last（u100），可正常关闭
+    const off = await worker.fetch(makeReq('/api/std-coin/config', {
+      method: 'POST',
+      body: { enabled: false },
+      headers: cookie,
+    }), env)
+    assert.equal(off.status, 200)
+    assert.equal((await off.json()).stdCoinEnabled, false)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+})
+
 test('源码审计：src 与前端不存在现金提现接口、流水线模块或微信提现绑定', () => {
   const dir = new URL('../src/', import.meta.url)
   for (const f of readdirSync(dir)) {
