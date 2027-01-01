@@ -258,6 +258,7 @@ export function publicStdCoinState(s, enabled = false) {
     signon: st.signon,
     signonTried: st.signonTried,
     chestCount: st.chest.count,
+    chestMax: Number(st.chest.max) || 50,
     chestNextAt: st.chest.nextAt,
     chestExhausted: st.chest.exhausted,
     mealCount: st.meals.ids.length,
@@ -794,7 +795,7 @@ export async function runStdCoinStep({
                 state.taskPlatDone[1107] = platTasks[1107].done
               }
               delete state.taskRetryAt[1107]
-              earnDelta(r.coins, `抽奖活动（+${r.coins}）`, `抽奖入账 +${r.coins} 金币`)
+              earnDelta(r.coins, '抽奖活动', `抽奖入账 +${r.coins} 金币`)
               notes.push(`抽奖 +${r.coins}`)
             } else {
               state.taskRetryAt[1107] = ctx.now() + STD_COIN_RECHECK_MS
@@ -858,7 +859,7 @@ export async function runStdCoinStep({
         const name = STD_COIN_TASK_NAMES[taskid] || `任务 ${taskid}`
         if (r.ok && r.coins > 0) {
           state.taskCounts[taskid] = Number(state.taskCounts[taskid] || 0) + 1
-          earnDelta(r.coins, `${name}（+${r.coins}）`, `${name} 入账 +${r.coins} 金币`)
+          earnDelta(r.coins, name, `${name} 入账 +${r.coins} 金币`)
           notes.push(`${name} +${r.coins}`)
           delete state.taskRetryAt[taskid]
           if (r.done > pst.done) pst.done = r.done
@@ -914,7 +915,7 @@ export async function runStdCoinStep({
 
     const nextBjHm = fmtHm(state.nextCheckAt)
     const tail = sched.allDoneToday
-      ? `今日任务已全部领满，明日 ${nextBjHm} 签到时间再启动`
+      ? `今日已全部领满，明日 ${nextBjHm} 继续`
       : `下次 ${nextBjHm} 自动继续`
     notes.push(tail)
     const briefNotes = notes.length > 4 ? [...notes.slice(0, 3), notes[notes.length - 1]] : notes

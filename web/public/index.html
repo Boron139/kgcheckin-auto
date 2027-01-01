@@ -1064,7 +1064,7 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
 .admCoinModeBtn.on small{color:#b07a1c}
 .admCoinModeBtn:disabled{opacity:.55;cursor:default}
 .admCoinBtns{display:flex;gap:8px;margin-top:8px}
-.admCoinBtn{flex:1;padding:8px 10px;border-radius:11px;border:1px solid var(--line);background:#fbfdff;font-size:11px;font-weight:700;color:var(--text);cursor:pointer}
+.admCoinBtn{flex:1;padding:9px 10px;border-radius:11px;border:1px solid var(--line);background:#fbfdff;font-size:12px;font-weight:700;color:var(--text);cursor:pointer}
 .admCoinBtn.on{border-color:#f3d79b;background:#fff9eb;color:#9a6100}
 .admCoinBtn:disabled{opacity:.5;cursor:default}
 }
@@ -1235,7 +1235,7 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
 .admCoinModeBtn.on small{color:#b07a1c}
 .admCoinModeBtn:disabled{opacity:.55;cursor:default}
 .admCoinBtns{display:flex;gap:8px;margin-top:8px}
-.admCoinBtn{flex:1;padding:8px 10px;border-radius:11px;border:1px solid var(--line);background:#fbfdff;font-size:11px;font-weight:700;color:var(--text);cursor:pointer}
+.admCoinBtn{flex:1;padding:9px 10px;border-radius:11px;border:1px solid var(--line);background:#fbfdff;font-size:12px;font-weight:700;color:var(--text);cursor:pointer}
 .admCoinBtn.on{border-color:#f3d79b;background:#fff9eb;color:#9a6100}
 .admCoinBtn:disabled{opacity:.5;cursor:default}
 .admSeg.big{gap:4px}
@@ -2431,16 +2431,17 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
       <div class="admCoinBox" id="acctStdCoinBox" style="margin-top:10px">
         <div class="admCoinHead">
           <span class="admCoinTitle">普通版刷金币 <span class="admCoinBadge off" id="stdCoinBadge">未开启</span></span>
-          <span id="stdCoinUpdated" style="font-size:10px;color:var(--faint)"></span>
+          <span id="stdCoinUpdated" style="font-size:11px;color:var(--muted,var(--faint));white-space:nowrap;flex-shrink:0"></span>
         </div>
         <div class="admCoinMain"><b id="stdCoinBalance">—</b><small id="stdCoinGain"></small></div>
-        <div class="admCoinMeta" id="stdCoinProgress">酷狗普通版 App 金币：每日签到 + 宝箱 1105 + 吃饭补贴 + 日常赚币任务（只赚金币、攒金币）</div>
-        <div id="stdCoinLog" style="margin-top:6px;font-size:11px;color:var(--muted,var(--faint));line-height:1.5;max-height:72px;overflow:auto"></div>
+        <div class="admCoinMeta" id="stdCoinProgress" style="white-space:pre-line;line-height:1.55">酷狗普通版 App 金币：每日签到 + 宝箱 1105 + 吃饭补贴 + 日常赚币任务（只赚金币、攒金币）</div>
+        <div id="stdCoinLog" style="margin-top:6px;font-size:11.5px;color:var(--muted,var(--faint));line-height:1.65;max-height:92px;overflow-y:auto;white-space:pre-line"></div>
         <div class="admCoinBtns" style="margin-top:8px">
           <button class="admCoinBtn" id="stdCoinToggle" type="button">开启普通版刷金币</button>
           <button class="admCoinBtn" id="stdCoinRun" type="button">立即执行一次</button>
         </div>
-      <p class="admAcctNote">补签立即生效；账号之后仍会按原签到时间自动领取。</p>
+      </div>
+      <p class="admAcctNote" style="margin:10px 0 0">手动执行立即生效；账号之后仍会按原签到/唤醒时间自动领取。</p>
     </div>
   </div>
 
@@ -4152,32 +4153,47 @@ function renderStdCoin(a) {
   $('stdCoinGain').textContent = c && c.earnedToday > 0 ? `今日 +${Number(c.earnedToday).toLocaleString('zh-CN')}` : '';
 
   const chestN = c ? (c.chestCount != null ? Number(c.chestCount) : Number(c.chest && c.chest.count || 0)) : 0;
+  const chestMaxN = (c && Number(c.chestMax)) || 50;
   const mealN = c ? (c.mealCount != null ? Number(c.mealCount) : (c.meals && Array.isArray(c.meals.ids) ? c.meals.ids.length : 0)) : 0;
   const mealMaxN = (c && c.mealMax) || 4;
   const rounds = c ? (Array.isArray(c.rounds) && c.rounds.length ? c.rounds : (Array.isArray(c.roundLog) ? c.roundLog.slice(-8).reverse() : [])) : [];
+  const nextHm = c && c.nextCheckAt ? fmtBJT(c.nextCheckAt).slice(0, 5) : '';
+  const isNextTomorrow = (() => {
+    if (!c || !c.nextCheckAt) return false;
+    const nowBj = new Date(Date.now() + 8 * 3600 * 1000);
+    const nxBj = new Date(Number(c.nextCheckAt) + 8 * 3600 * 1000);
+    return nxBj.getUTCDate() !== nowBj.getUTCDate();
+  })();
 
   const prog = $('stdCoinProgress');
   if (c && (c.lastMsg || chestN || mealN || c.signonTried)) {
     const parts = [];
     parts.push(c.signonTried ? '签到已领' : '签到待领');
-    parts.push(`宝箱 ${chestN} 次`);
-    parts.push(`餐补 ${mealN}/${mealMaxN} 餐`);
-    if (c.phase === 'done') parts.push('今日已满');
-    if (c.loginExpired) parts.push('登录已过期，需重新扫码');
-    prog.textContent = parts.join(' · ') + (c.lastMsg ? '｜' + c.lastMsg : '');
+    parts.push(`宝箱 ${chestN}/${chestMaxN}`);
+    parts.push(`餐补 ${mealN}/${mealMaxN}`);
+    // 第一行放结构化进度，第二行放状态结论；done 时不再重复叠加“今日已满”与长串 lastMsg
+    let line2 = '';
+    if (c.loginExpired) line2 = '登录已过期，请重新扫码登录';
+    else if (c.phase === 'done') line2 = nextHm ? `已全部领满，${isNextTomorrow ? '明日 ' : ''}${nextHm} 继续` : '今日已全部领满';
+    else if (c.lastMsg) line2 = String(c.lastMsg).replace(/今日已全部领满，明日 \d{2}:\d{2} 继续$/, (m) => (nextHm ? `下次 ${nextHm} 自动继续` : m));
+    prog.textContent = parts.join(' · ') + (line2 ? '\n' + line2 : '');
   } else {
     prog.textContent = on
       ? `开始时间跟随「每日签到时间」（当前 ${(c && c.startMin != null ? String(Math.floor(c.startMin/60)).padStart(2,'0')+':'+String(c.startMin%60).padStart(2,'0') : '00:00')} 起）· 到点自动执行 · 今日做满后睡到明日签到时间 · 23:10后静默`
       : '酷狗普通版 App 金币：每日签到 + 宝箱 + 餐补 + 日常赚币任务（只赚金币、攒金币）';
   }
   prog.classList.toggle('admCoinErr', Boolean(c && c.loginExpired));
-  const nextTxt = c && c.nextCheckAt && c.phase !== 'done' ? ' · 下次 ' + fmtBJT(c.nextCheckAt) : '';
-  $('stdCoinUpdated').textContent = c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt) + nextTxt : '';
+  $('stdCoinUpdated').textContent = nextHm ? `下次 ${isNextTomorrow ? '明日 ' : ''}${nextHm}` : (c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt).slice(0, 5) : '');
 
   const logBox = $('stdCoinLog');
   if (logBox) {
-    const rows = rounds.slice(0, 4);
-    logBox.textContent = rows.map((r) => `${r.delta > 0 ? '+' + r.delta : '·'} ${r.label}`).join('  ｜  ');
+    const rows = rounds.slice(0, 5);
+    logBox.textContent = rows.map((r) => {
+      // 兼容历史 label 自带的（+xx）后缀，避免 +20 名称（+20）金额显示两遍
+      const cleanLabel = String(r.label || '').replace(/[（(]\s*\+\d+\s*[）)]/g, '').trim();
+      const tm = r.at ? fmtBJT(r.at).slice(0, 5) + ' ' : '';
+      return `${tm}${r.delta > 0 ? '+' + r.delta : '·'} ${cleanLabel}`;
+    }).join('\n');
   }
 
   const btnT = $('stdCoinToggle');
@@ -4185,7 +4201,7 @@ function renderStdCoin(a) {
   btnT.classList.toggle('on', on);
   btnT.disabled = stdCoinBusy;
   const btnR = $('stdCoinRun');
-  btnR.textContent = stdCoinBusy ? '执行中…' : '立即刷一步';
+  btnR.textContent = stdCoinBusy ? '执行中…' : '立即执行一次';
   btnR.disabled = stdCoinBusy || !on;
 }
 

@@ -59,7 +59,7 @@ const COOKIE_NAME = 'kg_sess'
  * 例：2026-12-14-a。页面会拿它和本机记住的版本对比，不一致就带 ?v= 重新加载一次，
  * 这样即使浏览器缓存了旧页面，也会自动切到新版。
  */
-const APP_VERSION = '2027-01-01-h'
+const APP_VERSION = '2027-01-01-k'
 /** 单 IP 每天最多扫码验证次数（防刷会话，不影响正常用户） */
 const CLAIM_DAILY_LIMIT = 20
 
@@ -2111,6 +2111,21 @@ async function releaseStdCoinRunLock(env, lock, userid) {
   await d1ReleaseLock(env, key, lock).catch(() => {})
 }
 
+/** stdCoin 写库兜底重试：避免恰逢 accounts:lock 被 VIP/用户操作短暂占用（默认仅等 2s）导致整批刷币结果丢失 */
+async function patchStdCoinWithRetry(env, userid, stdCoinState) {
+  let lastErr = null
+  for (let i = 0; i < 3; i++) {
+    try {
+      await applyAccountPatches(env, [{ userid: String(userid), patch: { stdCoin: stdCoinState } }])
+      return
+    } catch (e) {
+      lastErr = e
+      if (i < 2) await new Promise((r) => setTimeout(r, 500 * (i + 1)))
+    }
+  }
+  throw lastErr
+}
+
 async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_DEFAULT, source = 'cron' } = {}) {
   const list = (state && state.accounts || []).filter((a) =>
     (!only || String(a.userid) === String(only)) && (only ? true : stdCoinEnabledFor(env, a))
@@ -2147,7 +2162,7 @@ async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_
         st.lastRunAt = Date.now()
         st.phase = 'running'
         st.nextCheckAt = Date.now() + 15 * 60 * 1000
-        await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: st } }])
+        await patchStdCoinWithRetry(env, acc.userid, st)
         processed += 1
         lastState = st
         if (only) break
@@ -2166,7 +2181,7 @@ async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_
       lastState = r.state
       calls += Number(r.calls) || 0
       gained += Number(r.gained) || 0
-      await applyAccountPatches(env, [{ userid: String(acc.userid), patch: { stdCoin: r.state } }])
+      await patchStdCoinWithRetry(env, acc.userid, r.state)
       processed += 1
       if (only) break
     } finally {
@@ -2184,7 +2199,7 @@ export default {
    *   - 正常推进不写 oplog / cron:last，只在有失败时写日志；
    *   - 心跳与最近一轮摘要合并成一个 cron:beat，每小时最多写一次；
    *   - VIP 的 cron:lock 不主动删除，靠 150 秒 TTL 自然过期（小于 3 分钟的快车道间隔）；
-   *     金币独立推进时用完即删锁，避免挡住下一分钟的 VIP 工作，且统一至少隔 8 分钟推进一截以保住 1000 次 KV 写额度。
+   *     普通版刷金币独立事件驱动推进，只持 stdcoin:run:<uid> 账号锁，不占用 cron:lock，避免卡住 VIP/概念版金币。
    * 每账号每跳领取次数 / 每跳处理账号数由 SIGNIN_CLAIMS / SIGNIN_LIMIT 控制；
    * 迟到账号先听歌、最多 8 个；已完成听歌的账号用剩余名额，稳态最多 16 个。
    */
@@ -2300,36 +2315,22 @@ export default {
             text: `金币任务出错：${(e && e.message) || e}`,
           }).catch(() => {})
         }
-        // 普通版刷金币（新增模块，仅赚金币）：事件驱动精确唤醒。
-        // 每分钟 Cron 只做本地内存 stdCoinDue 判断（0 上游请求、不到点不拿锁不写库），
-        // 给 VIP 与概念版金币让路后子请求预算充足才推进，单跳最多 1 个到点账号。
+        // 普通版刷金币（仅管理员开启）：事件驱动精确唤醒。
+        // 每分钟 Cron 只做本地内存 stdCoinDue 判断（0 上游请求、不到点不拿锁不写库）。
+        // 关键隔离：普通版刷币不抢全局 cron:lock（真实 sleep 一批需 40–90 秒，若持有全局锁会把
+        // 下一分钟的 VIP 签到 / 概念版金币 Cron 卡在抢锁门外），只依赖 stdcoin:run:<uid> 账号锁防重入。
         try {
           const nowMs = Date.now()
           if (state && !failure) {
             const dueList = state.accounts.filter((a) => stdCoinEnabledFor(env, a) && stdCoinDue(a, nowMs, startMinutes(a, today)))
-            const remain = 46 - vipCalls - coinCalls - 4
-            if (dueList.length && remain >= 6) {
-              let stdLockHeld = false
-              let stdLock = null
-              let canRunStd = false
-              if (lockHeld) {
-                canRunStd = true
-              } else {
-                stdLock = await acquireCronLock(env, CRON_LOCK_TTL)
-                if (stdLock) { canRunStd = true; stdLockHeld = true }
-              }
-              if (canRunStd) {
-                try {
-                  try { state = await readState(env) } catch {}
-                  const sr = await runStdCoinTick(env, state, { budget: Math.min(STD_COIN_BUDGET_DEFAULT, remain) })
-                  if (sr.processed > 0) {
-                    const info = { processed: sr.processed, calls: sr.calls, gained: sr.gained }
-                    if (work) work.stdCoin = info
-                    else work = { at, ok: true, ticked: 0, calls: sr.calls, claimed: 0, stdCoin: info }
-                  }
-                } finally {
-                  if (stdLockHeld) await releaseCronLock(env, stdLock)
-                }
+            const remain = 44 - vipCalls - coinCalls
+            if (dueList.length && remain >= 10) {
+              try { state = await readState(env) } catch {}
+              const sr = await runStdCoinTick(env, state, { budget: Math.min(STD_COIN_BUDGET_DEFAULT, remain) })
+              if (sr.processed > 0) {
+                const info = { processed: sr.processed, calls: sr.calls, gained: sr.gained }
+                if (work) work.stdCoin = info
+                else work = { at, ok: true, ticked: 0, calls: sr.calls, claimed: 0, stdCoin: info }
               }
             }
           }

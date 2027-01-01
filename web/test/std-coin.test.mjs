@@ -815,3 +815,73 @@ test('源码审计：src 与前端不存在现金提现接口、流水线模块�
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
   assert.equal(/\/withdraw\/|withdraw\/apply|login_by_openplat|wx-openid|现金提现|微信提现/.test(html), false)
 })
+
+test('三次复盘修复：Cron 普通版刷币不抢也不释放全局 cron:lock（预占 cron:lock 时仍能独立推进）', async () => {
+  const env = makeEnv()
+  const tokenEnc = await __test.sealToken(env, 'std-cron-lock-token')
+  const today = __test.cnDate()
+  await __test.mutateAccounts(env, (s) => ({
+    ...s,
+    accounts: [{
+      userid: 'std_cron_iso_1', nickname: '锁隔离测试号', addedAt: new Date().toISOString(),
+      tokenEnc, stdCoinEnabled: true, startMin: 0,
+      checkin: { ...__test.emptyCheckin(today), done: true },
+      stdCoin: { date: today, phase: 'running', nextCheckAt: Date.now() - 5000, lastRunAt: 0, signonTried: false },
+    }],
+    source: 'add',
+  }))
+  // 模拟另一个分片的 VIP/概念版正持有有效全局 cron:lock
+  const heldVal = `otherworker|${Date.now() + 120000}`
+  await env.DB.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('cron:lock', ?)").bind(heldVal).run()
+
+  const urls = []
+  const origFetch = globalThis.fetch
+  globalThis.fetch = mockFetchFactory(urls)
+  const waits = []
+  try {
+    worker.scheduled({ scheduledTime: Date.now(), cron: '* * * * *' }, env, { waitUntil: (p) => waits.push(p) })
+    await Promise.all(waits)
+  } finally {
+    globalThis.fetch = origFetch
+  }
+
+  const after = await __test.readState(env)
+  const acc = after.accounts.find((a) => a.userid === 'std_cron_iso_1')
+  assert.ok(acc && Number(acc.stdCoin.lastRunAt) > 0, 'cron:lock 被其它任务占用时，普通版刷币仍应独立推进并落库')
+  assert.ok(Number(acc.stdCoin.earnedToday) > 0, '独立推进应产生真实平台金币入账')
+
+  const lockRow = await env.DB.prepare("SELECT value FROM meta WHERE key = 'cron:lock'").first()
+  assert.equal(lockRow && lockRow.value, heldVal, '普通版刷币不得占用、覆盖或释放其它任务持有的 cron:lock')
+})
+
+test('三次复盘展示与 HTML 结构防回归：chestMax 下发、日志 label 不重复金额、acctSheet 在 annModal 前闭合', async () => {
+  const pub = publicStdCoinState({ chest: { count: 3, max: 50 }, meals: { ids: [1, 2] } }, true)
+  assert.equal(pub.chestMax, 50)
+
+  const r = await runStdCoinStep({
+    prev: null, token: 't', userid: '1', today: '2027-01-01',
+    now: 1798704000000, maxCalls: 30, fetchImpl: mockFetchFactory([], { plat: { 45: { done: 20, max: 50 } } }), sleepImpl: async () => {},
+  })
+  for (const e of r.state.roundLog) {
+    assert.equal(/[（(]\s*\+\d+\s*[）)]/.test(e.label), false, `roundLog label 不应再内嵌金额导致前端 +delta 重复显示: ${e.label}`)
+  }
+
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
+  const iStart = html.indexOf('id="acctSheet"')
+  const iAnn = html.indexOf('id="annModal"')
+  assert.ok(iStart > 0 && iAnn > iStart)
+  const seg = html.slice(html.lastIndexOf('<div', iStart), iAnn)
+  let depth = 0
+  for (const m of seg.matchAll(/<(\/?)div\b[^>]*>/g)) {
+    depth += m[1] ? -1 : 1
+  }
+  assert.equal(depth, 0, '从 #acctSheet 到 #annModal 之间 div 开闭必须归零，避免公告弹窗被吞进账号弹窗导致关闭账号弹窗后公告无法显示')
+
+  const src = readFileSync(new URL('../src/index.js', import.meta.url), 'utf8')
+  const s0 = src.indexOf('// 普通版刷金币（仅管理员开启）：事件驱动精确唤醒')
+  const s1 = src.indexOf('// 非工作分钟且没有金币推进', s0)
+  const block = src.slice(s0, s1)
+  assert.ok(s0 > 0 && s1 > s0)
+  assert.equal(block.includes('acquireCronLock') || block.includes('releaseCronLock'), false, '普通版刷币调度块不得调用全局 cron:lock 锁')
+  assert.equal(src.includes('patchStdCoinWithRetry(env, acc.userid'), true, '刷币结果写库必须走带重试的兜底函数')
+})
