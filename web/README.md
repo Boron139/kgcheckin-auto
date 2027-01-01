@@ -101,11 +101,11 @@ Cron 每分钟触发，代码按待处理账号数门控：待处理 ≤16 个�
 
 独立于概念版金币的模块，面向酷狗普通版 App：网关 `https://gateway.kugou.com/mstc/musicsymbol/v1`，固定参数 `appid=1005 / clientver=20909 / srcappid=2919 / framework=hp / appver=1069`；Web 类路径用 web 盐 + 毫秒 `clienttime`，其余写接口用 android 盐 + 秒级 `clienttime`，`/task/submit` 额外带 `ticket = md5(userid + taskid + 秒级时间 + TICKET_SALT)`。
 
-- **任务范围**：每日金币签到（`/task/signon`）、宝箱 `1105`（日上限 50）、吃饭补贴 `1108`（日上限 4）、21 个日常赚币任务（`9/1109/45/1107/1139/1175/1160/6/21/23/28/29/31/35/36/37/1192/1198/2176/2192/2193`，`1107` 需先抽奖再提交）。
+- **任务范围（端到端核验）**：先读 `/task/sign_state` 与 `/system/infos` 对齐真实进度，平台 `done>=max` 一律不提交。自动白名单：`45`（平台上限不写死）、`1123`、`2103`、`1139`、`1175`、`9`、`1160`，加核心固定项（签到、`1105` 宝箱日上限 50、`1108` 餐补日上限 4、`1107` 抽奖）。其余需 App 内真实行为或外部跳转的任务只读同步不盲目提交；`50053`（签名过期）与 `50048`（参数错误）不当成已做满。
 - **功能边界**：不调用任何提现 / 兑换接口，不绑定微信 openid，不跑会员兑换（`2238` 等）；金币只读取与累积。
-- **开关与存储**：账号记录 `stdCoinEnabled`（默认 `false`）与 `stdCoin` 状态对象（`balance / earnedToday / signon / chest / meals / taskCounts / taskDead / taskFails / earnPauseUntil / roundLog / lastRunAt / lastMsg / loginExpired` 等），无需新增 D1 列或表。也可用 `[vars] STD_COIN_USERIDS` 白名单强制开启。
-- **调度**：Cron 中 `runStdCoinTick` 每跳最多处理 1 个账号、`STD_COIN_BUDGET_DEFAULT=12` 次上游请求；`stdCoinDue` 要求距 `lastRunAt` 满 10 分钟，宝箱到点（`chest.due` 且未耗尽）时缩短为 5 分钟；`earnPauseUntil` 风控退避期内不推进。无有效 token 时只写「需重新扫码」状态，不发请求。
-- **接口权限**：`GET /api/std-coin/status?userid=`、`POST /api/std-coin/config {userid, enabled}`、`POST /api/std-coin/run {userid}`。管理员可操作任意账号（`config` 可带 `runNow` 立即执行）；扫码访客只能操作本人会话 `userids` 内的账号（`config` 缺省取 `last`，`runNow` 被忽略，手动执行走 `/run` 的 10 秒冷却），越权 `403`、未登录 `401`。`config` 返回实际生效的 `stdCoinEnabled` 及 `requestedEnabled / forced`（白名单强制开启时 `forced=true`）。管理端账号详情卡片与访客端首页 /「我的」页均提供入口。
+- **开关与存储**：账号记录 `stdCoinEnabled`（默认 `false`）与 `stdCoin` 状态对象（`startMin / phase / nextCheckAt / balance / earnedToday / lastBalDelta / signon / chest / meals / taskCounts / taskRetryAt / roundLog / lastRunAt / lastMsg / loginExpired` 等），无需新增 D1 列或表。`[vars] STD_COIN_USERIDS` 语义为名单内强制开启（非权限限制）。
+- **调度**：`runStdCoinTick` 每跳最多处理 1 个账号（`lastRunAt` 最久优先）、`STD_COIN_BUDGET_DEFAULT=30`（受本跳 VIP/概念版让路后剩余预算约束）；开始时间复用 `startMinutes(acc, today)`。`running` 距 `lastRunAt` 满 3 分钟续跑，`done` 到 `nextCheckAt`（下一整点）再检测；23:10–24:00 静默（`stdCoinRestWindow`）。
+- **接口权限（仅管理员）**：`GET /api/std-coin/status?userid=`、`POST /api/std-coin/config {userid, enabled, runNow?}`、`POST /api/std-coin/run {userid}` 全部仅管理员可用；未登录 `401`，访客一律 `403`。`config` 返回实际生效的 `stdCoinEnabled` 及 `requestedEnabled / forced`（`STD_COIN_USERIDS` 强制开启时 `forced=true`）。仅管理端账号详情弹窗提供入口，访客列表不返回 `stdCoin` 详情。
 
 ### 每个账号的签到时间（`checkinAt` / `checkinWindow`）
 
@@ -255,9 +255,9 @@ npx wrangler dev -c wrangler.worker.toml --port 8788 --ip 127.0.0.1
 | GET | `/api/coin/status` | 查询金币状态：管理员任意 `userid`；扫码用户只能查自己会话里的账号（默认当前账号）；返回 `coinEnabled`、`coinMode` 与精简金币状态 |
 | POST | `/api/coin/config` | 金币任务开关与版本选择（仅 admin）：`{userid, enabled, mode?:"standard"|"aggressive", runNow?}`；切换 `mode` 会清空该账号当天进度；返回 `coinEnabled` / `coinMode` / `coin` |
 | POST | `/api/coin/run` | 立即推进该账号金币任务一步：管理员任意账号；扫码用户只能推进自己已开启金币的账号（6 秒冷却；激进版单跳最多 10 次上游请求） |
-| GET | `/api/std-coin/status` | 普通版刷金币状态：admin 任意账号，访客仅本人会话内账号；`?userid=`，返回 `stdCoinEnabled` 与精简状态 |
-| POST | `/api/std-coin/config` | 普通版刷金币开关：admin 任意账号（可 `runNow`），访客仅本人账号且 `runNow` 忽略；`{userid, enabled}`，写 `stdCoinEnabled`，返回 `requestedEnabled/forced` |
-| POST | `/api/std-coin/run` | 立即推进普通版刷金币一步：admin 任意账号，访客仅本人已开启账号（10 秒冷却）；`{userid}`；10 分钟 / 宝箱 5 分钟间隔，单跳最多 12 次请求 |
+| GET | `/api/std-coin/status` | 普通版刷金币状态（仅 admin，访客 403）：`?userid=`，返回 `stdCoinEnabled` 与精简状态 |
+| POST | `/api/std-coin/config` | 普通版刷金币开关（仅 admin，访客 403）：`{userid, enabled, runNow?}`，写 `stdCoinEnabled`，返回 `requestedEnabled/forced` |
+| POST | `/api/std-coin/run` | 立即推进普通版刷金币一步（仅 admin，访客 403，需已开启）：`{userid}` |
 | GET/POST | `/api/guest-config` | 游客配额与总账号上限（仅 admin）；`totalLimit` 默认 300，`0–1000` |
 | GET | `/api/logs` | 运行日志 + 运行概览（仅 admin）：`events[]` + `runtime{}` |
 | GET | `/api/announcements` | 公开读取已发布公告；登录成功后的主页面才拉取，登录页不显示 |
