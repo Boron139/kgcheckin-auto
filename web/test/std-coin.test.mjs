@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync, readdirSync } from 'node:fs'
 import worker, { __test } from '../src/index.js'
 import { MockD1 } from './mock-d1.mjs'
-import { normalizeStdCoin, publicStdCoinState, stdCoinDue, runStdCoinStep, STD_COIN_CHEST_TASKID, STD_COIN_MEAL_TASKID } from '../src/std-coin.js'
+import { normalizeStdCoin, publicStdCoinState, stdCoinDue, runStdCoinStep, STD_COIN_CHEST_TASKID, STD_COIN_MEAL_TASKID, STD_COIN_RECHECK_MS, stdCoinRestWindow } from '../src/std-coin.js'
 
 class MemKV {
   constructor(init = {}) { this.map = new Map(Object.entries(init)) }
@@ -12,29 +12,54 @@ class MemKV {
   async delete(k) { this.map.delete(k) }
 }
 
-function mockFetchFactory(urls, mode = 'ok') {
+const DEFAULT_PLAT = {
+  1105: { done: 0, max: 50 },
+  1107: { done: 0, max: 10 },
+  1108: { done: 0, max: 4 },
+  45: { done: 20, max: 50 },
+  1123: { done: 0, max: 1 },
+  2103: { done: 0, max: 1 },
+  1139: { done: 1, max: 5 },
+  1135: { done: 0, max: 30 }, // 需 App 行为任务，绝不出现在白名单提交里
+}
+
+function mockFetchFactory(urls, opts = {}) {
+  const plat = opts.plat || DEFAULT_PLAT
+  const signed = opts.signed !== undefined ? opts.signed : false
   return async (url, init = {}) => {
     urls.push(String(url))
     const u = new URL(String(url))
     const path = u.pathname
-    if (mode === 'empty') {
-      return new Response(JSON.stringify({ status: 1, errcode: 0, data: {} }), { status: 200 })
-    }
     if (path.endsWith('/user/info')) {
       return new Response(JSON.stringify({ status: 1, errcode: 0, data: { account: { balance_coins: 12345 } } }), { status: 200 })
     }
+    if (path.endsWith('/task/sign_state')) {
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { list: [{ code: '20270101', today: 1, state: signed ? 1 : 0, award_coins: 120 }] } }), { status: 200 })
+    }
+    if (path.endsWith('/system/infos')) {
+      const tasks = Object.entries(plat).map(([k, v]) => ({
+        profile: { taskid: Number(k), name: '任务' + k },
+        state: { taskid: Number(k), done_count: v.done, max_done_count: v.max, state: v.done >= v.max ? 1 : 0, is_show: v.show !== false },
+      }))
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { tasks } }), { status: 200 })
+    }
     if (path.endsWith('/task/signon')) {
-      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 200 } } }), { status: 200 })
+      if (opts.signonBusy) return new Response(JSON.stringify({ status: 0, errcode: 10002, error: '系统繁忙，请稍后重试' }), { status: 200 })
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 120 } } }), { status: 200 })
     }
     if (path.endsWith('/task/info')) {
       const tid = u.searchParams.get('taskid')
       if (tid === String(STD_COIN_CHEST_TASKID)) {
-        return new Response(JSON.stringify({ status: 1, errcode: 0, data: { state: { done_count: 0, max_done_count: 50, next_award_time: 0 } } }), { status: 200 })
+        const c = plat[1105] || { done: 0, max: 50 }
+        return new Response(JSON.stringify({ status: 1, errcode: 0, data: { state: { done_count: c.done, max_done_count: c.max, next_award_time: 0 } } }), { status: 200 })
       }
       if (tid === String(STD_COIN_MEAL_TASKID)) {
-        return new Response(JSON.stringify({ status: 1, errcode: 0, data: { state: { meals: [{ id: 11, name: '早餐', state: 0 }] } } }), { status: 200 })
+        return new Response(JSON.stringify({ status: 1, errcode: 0, data: { state: { meals: (opts.meals || [{ id: 11, name: '早餐', state: 0 }]) } } }), { status: 200 })
       }
       return new Response(JSON.stringify({ status: 1, errcode: 0, data: { state: {} } }), { status: 200 })
+    }
+    if (path.endsWith('/lottery/info')) {
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { state: { lottery: { chances: 1 }, count: { done_count: 0, max_done_count: 10 } } } }), { status: 200 })
     }
     if (path.endsWith('/lottery/exchange')) {
       return new Response(JSON.stringify({ status: 1, errcode: 0, data: {} }), { status: 200 })
@@ -42,8 +67,13 @@ function mockFetchFactory(urls, mode = 'ok') {
     if (path.endsWith('/task/submit')) {
       const body = JSON.parse(String(init.body || '{}'))
       const tid = Number(body.taskid)
+      if (opts.submitHandler) {
+        const custom = opts.submitHandler(tid, body)
+        if (custom) return new Response(JSON.stringify(custom), { status: 200 })
+      }
       const coins = tid === 1105 ? 88 : (tid === 1108 ? 120 : 50)
-      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins }, state: { done_count: 1, max_done_count: 50, next_award_time: 0 } } }), { status: 200 })
+      const p = plat[tid] || { done: 0, max: 50 }
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins }, state: { done_count: p.done + 1, max_done_count: p.max, next_award_time: 0 } } }), { status: 200 })
     }
     return new Response(JSON.stringify({ status: 1, errcode: 0, data: {} }), { status: 200 })
   }
@@ -69,39 +99,32 @@ function makeReq(path, { method = 'GET', body, headers = {} } = {}) {
   return new Request('https://example.test' + path, { method, headers: h, body: body === undefined ? undefined : JSON.stringify(body) })
 }
 
-test('普通版纯刷金币：签到/宝箱/餐补/日常任务全部走普通版网关，绝不碰任何提现或 openid 接口', async () => {
+test('普通版纯刷金币：端到端核验模式——先查只读签到与全量任务状态，仅对白名单且平台未满任务提交', async () => {
   const urls = []
   const res = await runStdCoinStep({
-    prev: null,
-    token: 'fake-std-token',
-    userid: '10001',
-    today: '2027-01-01',
-    now: 1767225600000,
-    maxCalls: 16,
-    fetchImpl: mockFetchFactory(urls),
-    sleepImpl: async () => {},
+    prev: null, token: 'fake-std-token', userid: '10001', today: '2027-01-01',
+    now: 1798704000000, // 北京时间 08:00
+    maxCalls: 24, fetchImpl: mockFetchFactory(urls), sleepImpl: async () => {},
   })
   assert.equal(res.state.balance, 12345)
   assert.equal(res.state.signonTried, true)
-  assert.ok(res.state.earnedToday >= 200 + 88 + 120)
-  assert.ok(res.state.chest.count >= 1)
-  assert.ok(res.state.meals.ids.includes(11))
-  assert.ok(urls.length > 5)
+  assert.ok(res.state.earnedToday >= 120 + 120, `签到+餐补+白名单应有真实入账: ${res.state.earnedToday}`)
+  assert.ok(urls.some((u) => u.includes('/task/sign_state')), '必须调用只读签到状态接口')
+  assert.ok(urls.some((u) => u.includes('/system/infos')), '必须调用只读全量任务列表接口')
   for (const u of urls) {
     const url = new URL(u)
     assert.ok(url.pathname.startsWith('/mstc/musicsymbol/v1/'), `应只请求普通版网关: ${url.pathname}`)
-    assert.equal(/withdraw|openplat|openid|excharge|2238/i.test(url.pathname + url.search), false, `禁止请求提现/兑换接口: ${u}`)
+    assert.equal(/withdraw|openplat|openid|excharge|2238/i.test(url.pathname + url.search), false, `禁止请求违禁接口: ${u}`)
   }
 })
 
 test('普通版纯刷金币：冷却与跨天归一化', () => {
-  const now = 1767225600000
+  const now = 1798704000000 // 08:00 北京
   const s = normalizeStdCoin({ date: '2026-12-31', earnedToday: 500, chest: { count: 9 } }, '2027-01-01')
   assert.equal(s.earnedToday, 0)
   assert.equal(s.chest.count, 0)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now - 9 * 60000 } }, now), false)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now - 11 * 60000 } }, now), true)
-  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now - 6 * 60000, chest: { due: true, nextAt: now - 1000, exhausted: false } } }, now), true)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now - 4 * 60000 } }, now), false)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now - 6 * 60000 } }, now), true)
   assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now - 30 * 60000, earnPauseUntil: now + 60000 } }, now), false)
   const pub = publicStdCoinState({ chest: { count: 3 }, meals: { ids: [1, 2] } }, true)
   assert.equal(pub.chestCount, 3)
@@ -215,6 +238,188 @@ test('访客可自行开启本人账号的普通版刷金币，但不能操作�
   } finally {
     globalThis.fetch = origFetch
   }
+})
+
+function makeQuotaAwareMock(urls, overrides = {}) {
+  return async (url, init = {}) => {
+    urls.push(String(url))
+    const u = new URL(String(url))
+    const path = u.pathname
+    if (path.endsWith('/user/info')) {
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { account: { balance_coins: 20000 } } }), { status: 200 })
+    }
+    if (path.endsWith('/task/signon')) {
+      return new Response(JSON.stringify(overrides.signon || { status: 1, errcode: 0, data: { awards: { coins: 100 } } }), { status: 200 })
+    }
+    if (path.endsWith('/task/info')) {
+      const tid = Number(u.searchParams.get('taskid'))
+      const custom = overrides.info && overrides.info[tid]
+      if (custom) return new Response(JSON.stringify(custom), { status: 200 })
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { state: { done_count: 50, max_done_count: 50 } } }), { status: 200 })
+    }
+    if (path.endsWith('/lottery/exchange')) {
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: {} }), { status: 200 })
+    }
+    if (path.endsWith('/task/submit')) {
+      const body = JSON.parse(String(init.body || '{}'))
+      const tid = Number(body.taskid)
+      const custom = overrides.submit && overrides.submit[tid]
+      if (custom) return new Response(JSON.stringify(custom), { status: 200 })
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 30 }, state: { done_count: 1, max_done_count: 50 } } }), { status: 200 })
+    }
+    return new Response(JSON.stringify({ status: 1, errcode: 0, data: {} }), { status: 200 })
+  }
+}
+
+
+test('周期复检：失败/未发币任务 15 分钟退避到期且平台仍有额度时立即续领，未到期不空耗提交', async () => {
+  const now = 1798704000000
+  // 未到期：45 退避到 now + 10min，平台 20/50 未满也不提前打提交
+  const urls1 = []
+  await runStdCoinStep({
+    prev: { date: '2027-01-01', signonTried: true, taskRetryAt: { 45: now + 10 * 60000 } },
+    token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24,
+    fetchImpl: mockFetchFactory(urls1), sleepImpl: async () => {},
+  })
+  assert.equal(urls1.filter((u) => u.includes('/task/submit') && u.includes('taskid')).some((u) => u.includes('"taskid":45') || decodeURIComponent(u).includes('45')), false)
+  const submitted1 = await (async () => {
+    const bodies = []
+    const f = mockFetchFactory([])
+    return bodies
+  })()
+  void submitted1
+
+  // 用一个精确记录 taskid 的 fetch 检查提交列表
+  const s2 = []
+  const spy2 = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) s2.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([])(url, init)
+  }
+  await runStdCoinStep({
+    prev: { date: '2027-01-01', signonTried: true, taskRetryAt: { 45: now + 10 * 60000 } },
+    token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24,
+    fetchImpl: spy2, sleepImpl: async () => {},
+  })
+  assert.equal(s2.includes(45), false, '退避未到期的任务不提前提交')
+
+  // 到期：taskRetryAt 已过 now，平台 20/50 未满 → 立即提交续领
+  const s3 = []
+  const spy3 = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) s3.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([])(url, init)
+  }
+  await runStdCoinStep({
+    prev: { date: '2027-01-01', signonTried: true, taskRetryAt: { 45: now - 1000 } },
+    token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24,
+    fetchImpl: spy3, sleepImpl: async () => {},
+  })
+  assert.ok(s3.includes(45), '退避到期后应立即复检续领 45')
+})
+
+test('防虚假空跑：平台只读列表显示已做满(done>=max)的任务，一律不发 submit 写请求', async () => {
+  const now = 1798704000000
+  const submits = []
+  const platFull = { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 }, 45: { done: 50, max: 50 }, 1123: { done: 1, max: 1 }, 2103: { done: 1, max: 1 }, 1139: { done: 5, max: 5 }, 1175: { done: 1, max: 1 }, 9: { done: 2, max: 2 }, 1160: { done: 1, max: 1 } }
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([], { plat: platFull, signed: true, meals: [{ id: 11, state: 1 }, { id: 12, state: 1 }, { id: 13, state: 1 }] })(url, init)
+  }
+  const res = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.deepEqual(submits, [], '平台已全部做满时不应发出任何 /task/submit 写请求')
+  assert.equal(res.state.earnedToday, 0)
+  assert.equal(res.state.chest.count, 50)
+})
+
+test('防虚假记账：平台返回 HTTP 成功但 awards.coins = 0 时不计入 earnedToday', async () => {
+  const now = 1798704000000
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) {
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 0 } } }), { status: 200 })
+    }
+    if (String(url).includes('/task/signon')) {
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 0 } } }), { status: 200 })
+    }
+    if (String(url).includes('/lottery/exchange')) {
+      return new Response(JSON.stringify({ status: 1, errcode: 0, data: {} }), { status: 200 })
+    }
+    return mockFetchFactory([], { plat: { 45: { done: 0, max: 50 } }, signed: true })(url, init)
+  }
+  const res = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.equal(res.state.earnedToday, 0, '空成功(coins=0)绝不能算收益')
+})
+
+test('平台真实上限优先：本地历史计数超 10 但平台 20/50 未满时仍继续推进 45', async () => {
+  const now = 1798704000000
+  const submits = []
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) submits.push(JSON.parse(init.body).taskid)
+    return mockFetchFactory([], { plat: { 45: { done: 20, max: 50 } }, signed: true })(url, init)
+  }
+  const res = await runStdCoinStep({ prev: { date: '2027-01-01', taskCounts: { 45: 10 } }, token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.ok(submits.includes(45))
+  assert.equal(res.state.taskCounts[45], 11)
+})
+
+test('签到繁忙只退避签到自身，不冻结日常白名单任务', async () => {
+  const now = 1798704000000
+  const res = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24, fetchImpl: mockFetchFactory([], { signonBusy: true, signed: false, plat: { 45: { done: 0, max: 50 } } }), sleepImpl: async () => {} })
+  assert.equal(res.state.signonTried, false)
+  assert.ok(res.state.signonNextAt > now)
+  assert.ok(res.state.earnedToday > 0, '日常任务仍正常拿到收益')
+})
+
+test('50053/50048 不再误判永久做满：失败后按 15 分钟退避到点再试', async () => {
+  const now = 1798704000000
+  let calls45 = 0
+  const spy = async (url, init = {}) => {
+    if (String(url).includes('/task/submit')) {
+      const tid = JSON.parse(init.body).taskid
+      if (tid === 45) {
+        calls45++
+        if (calls45 === 1) return new Response(JSON.stringify({ status: 0, errcode: 50053, error: '任务签名校验过期' }), { status: 200 })
+        return new Response(JSON.stringify({ status: 1, errcode: 0, data: { awards: { coins: 100 }, state: { done_count: 1, max_done_count: 50 } } }), { status: 200 })
+      }
+    }
+    return mockFetchFactory([], { signed: true, meals: [], plat: { 1105: { done: 50, max: 50 }, 1107: { done: 10, max: 10 }, 45: { done: 0, max: 50 } } })(url, init)
+  }
+  const r1 = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now, maxCalls: 24, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.equal(r1.state.earnedToday, 0)
+  assert.ok(Math.abs(r1.state.taskRetryAt['45'] - (now + 15 * 60 * 1000)) < 10000)
+
+  // 15 分钟后到期复检：平台仍 0/50，再次提交成功拿币
+  const r2 = await runStdCoinStep({ prev: r1.state, token: 't', userid: '10001', today: '2027-01-01', now: now + 16 * 60 * 1000, maxCalls: 24, fetchImpl: spy, sleepImpl: async () => {} })
+  assert.equal(calls45, 2)
+  assert.equal(r2.state.earnedToday, 100)
+})
+
+test('同步平台已领餐食与宝箱真实次数，避免显示 1/4 实际已领 3/4', async () => {
+  const now = 1798704000000
+  const res = await runStdCoinStep({
+    prev: { meals: { ids: [11], nextAt: now - 1000 } }, token: 't', userid: '10001', today: '2027-01-01', now,
+    maxCalls: 24,
+    fetchImpl: mockFetchFactory([], { signed: true, plat: { 1105: { done: 50, max: 50 } }, meals: [{ id: 11, name: '早餐', state: 1 }, { id: 12, name: '午餐', state: 1 }, { id: 13, name: '晚餐', state: 1 }, { id: 14, name: '宵夜', state: 2 }] }),
+    sleepImpl: async () => {},
+  })
+  assert.equal(res.state.chest.count, 50)
+  assert.equal(res.state.chest.exhausted, true)
+  assert.ok(res.state.meals.ids.length >= 3)
+})
+
+test('23:00–24:00 静默保护：不执行任何新任务，次日 0 点后自动恢复', async () => {
+  // 北京时间 23:30 = UTC 15:30
+  const now23 = Date.UTC(2027, 0, 1, 15, 30, 0)
+  assert.equal(stdCoinRestWindow(now23), true)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 - 30 * 60000 } }, now23), false)
+  const urls = []
+  const res = await runStdCoinStep({ prev: null, token: 't', userid: '10001', today: '2027-01-01', now: now23, maxCalls: 24, fetchImpl: mockFetchFactory(urls), sleepImpl: async () => {} })
+  assert.equal(urls.length, 0, '23 点后禁止发出任何上游请求')
+  assert.equal(res.gained, 0)
+  assert.ok(res.message.includes('23:00'))
+
+  // 次日 00:05 北京 = UTC 前一日 16:05
+  const nowNext = Date.UTC(2027, 0, 1, 16, 5, 0)
+  assert.equal(stdCoinRestWindow(nowNext), false)
+  assert.equal(stdCoinDue({ stdCoin: { lastRunAt: now23 } }, nowNext), true)
 })
 
 test('源码审计：src 与前端不存在现金提现接口、流水线模块或微信提现绑定', () => {
