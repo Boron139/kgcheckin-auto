@@ -58,7 +58,7 @@ const COOKIE_NAME = 'kg_sess'
  * 例：2026-12-14-a。页面会拿它和本机记住的版本对比，不一致就带 ?v= 重新加载一次，
  * 这样即使浏览器缓存了旧页面，也会自动切到新版。
  */
-const APP_VERSION = '2027-01-01-d'
+const APP_VERSION = '2027-01-01-e'
 /** 单 IP 每天最多扫码验证次数（防刷会话，不影响正常用户） */
 const CLAIM_DAILY_LIMIT = 20
 
@@ -652,7 +652,8 @@ function stripAdminFields(account, env) {
   out.coinMode = coinModeFor(env, account)
   out.coin = publicCoinState(account.coin, out.coinMode)
   out.stdCoinEnabled = stdCoinEnabledFor(env, account)
-  out.stdCoin = publicStdCoinState(account.stdCoin, out.stdCoinEnabled)
+  out.stdCoinHourStart = accountHourStart(env, account)
+  out.stdCoin = publicStdCoinState({ ...(account.stdCoin || {}), hourStart: accountHourStart(env, account) }, out.stdCoinEnabled)
   return out
 }
 
@@ -2071,12 +2072,21 @@ function publicAnnouncement(a) {
   }
 }
 
-const STD_COIN_BUDGET_DEFAULT = 20
+const STD_COIN_BUDGET_DEFAULT = 30
+
+function accountHourStart(env, acc) {
+  const raw = acc && acc.stdCoinHourStart != null
+    ? acc.stdCoinHourStart
+    : (acc && acc.stdCoin && acc.stdCoin.hourStart != null ? acc.stdCoin.hourStart : (env && env.STD_COIN_START_HOUR))
+  const n = Number(raw)
+  return Number.isFinite(n) && n >= 0 && n <= 22 ? Math.floor(n) : 5
+}
 
 async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_DEFAULT, source = 'cron' } = {}) {
   const list = (state && state.accounts || []).filter((a) =>
     (!only || String(a.userid) === String(only)) && (only ? true : stdCoinEnabledFor(env, a))
   )
+  list.sort((a, b) => (Number(a.stdCoin && a.stdCoin.lastRunAt) || 0) - (Number(b.stdCoin && b.stdCoin.lastRunAt) || 0))
   const today = cnDate()
   const now = Date.now()
   let processed = 0
@@ -2100,6 +2110,7 @@ async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_
       now: Date.now(),
       maxCalls: Math.max(4, budget),
       source,
+      hourStart: accountHourStart(env, acc),
     })
     lastState = r.state
     const used = Number(r.calls) || 0
@@ -3207,12 +3218,26 @@ export default {
         const state = await readState(env)
         const acc = state.accounts.find((a) => String(a.userid) === userid)
         if (!acc) return bad('该账号不在列表中', 404)
-        await applyAccountPatches(env, [{ userid, patch: { stdCoinEnabled: enabled } }])
+        const enabledFinal = body.enabled !== undefined ? Boolean(body.enabled) : stdCoinEnabledFor(env, acc)
+        let hourStartPatch = null
+        if (body.hourStart !== undefined) {
+          const hn = Number(body.hourStart)
+          if (!Number.isInteger(hn) || hn < 0 || hn > 22) return bad('开始时间须为 0–22 的整数小时')
+          hourStartPatch = hn
+        }
+        const patchObj = { stdCoinEnabled: enabledFinal }
+        if (hourStartPatch !== null) {
+          patchObj.stdCoinHourStart = hourStartPatch
+          patchObj.stdCoin = { ...(acc.stdCoin || {}), hourStart: hourStartPatch }
+        }
+        await applyAccountPatches(env, [{ userid, patch: patchObj }])
         await appendLog(env, {
           kind: 'cfg',
           level: 'ok',
-          text: `${me.role === 'admin' ? '管理员' : '用户'}${enabled ? '开启' : '关闭'}普通版刷金币：${acc.nickname || userid}`,
-          meta: { userid, stdCoinEnabled: enabled, by: me.role },
+          text: hourStartPatch !== null && body.enabled === undefined
+            ? `普通版刷金币开始时间设为每天 ${hourStartPatch}:00：${acc.nickname || userid}`
+            : `${me.role === 'admin' ? '管理员' : '用户'}${enabledFinal ? '开启' : '关闭'}普通版刷金币：${acc.nickname || userid}`,
+          meta: { userid, stdCoinEnabled: enabledFinal, hourStart: hourStartPatch, by: me.role },
         })
         let tick = null
         // 仅管理员可在开启时立即执行；访客手动执行走 /api/std-coin/run（带 10 秒冷却与请求预算）
@@ -3233,7 +3258,7 @@ export default {
           stdCoinEnabled: effective,
           requestedEnabled: enabled,
           forced: effective && !enabled,
-          stdCoin: publicStdCoinState(after.stdCoin, effective),
+          stdCoin: publicStdCoinState({ ...(after.stdCoin || {}), hourStart: accountHourStart(env, after) }, effective),
           tick,
         })
       }
