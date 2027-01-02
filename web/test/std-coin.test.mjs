@@ -176,7 +176,7 @@ test('接口权限与开关：未授权拒绝、管理员开关落库、未开�
   }
 })
 
-test('普通版刷金币仅限管理员：访客开启/关闭/手动执行/查状态均 403 且零上游请求', async () => {
+test('普通版刷金币仅限管理员：访客开启/关闭/手动执行/查状态均 401 且零上游请求', async () => {
   const env = makeEnv()
   const tokenEnc = await __test.sealToken(env, 'std-token-abc')
   await __test.mutateAccounts(env, (s) => ({
@@ -203,29 +203,29 @@ test('普通版刷金币仅限管理员：访客开启/关闭/手动执行/查�
   const origFetch = globalThis.fetch
   globalThis.fetch = mockFetchFactory(urls)
   try {
-    // 个人使用：访客即使操作本人已验证账号，开启/关闭/手动执行/查状态也一律 403
+    // 关闭访客登录后：访客即使操作本人已验证账号，开启/关闭/手动执行/查状态也一律 401
     const cfg = await worker.fetch(makeReq('/api/std-coin/config', {
       method: 'POST',
       body: { userid: 'u100', enabled: true, runNow: true },
       headers: cookie,
     }), env)
-    assert.equal(cfg.status, 403)
+    assert.equal(cfg.status, 401)
     assert.equal((await cfg.json()).ok, false)
 
     const run = await worker.fetch(makeReq('/api/std-coin/run', {
       method: 'POST', body: { userid: 'u100' }, headers: cookie,
     }), env)
-    assert.equal(run.status, 403)
+    assert.equal(run.status, 401)
 
     const st = await worker.fetch(makeReq('/api/std-coin/status?userid=u100', { headers: cookie }), env)
-    assert.equal(st.status, 403)
+    assert.equal(st.status, 401)
 
     const off = await worker.fetch(makeReq('/api/std-coin/config', {
       method: 'POST',
       body: { enabled: false },
       headers: cookie,
     }), env)
-    assert.equal(off.status, 403)
+    assert.equal(off.status, 401)
 
     // 数据库里的开关未被访客改动
     const adminSt = await (await worker.fetch(makeReq('/api/std-coin/status?userid=u100', { headers: { 'X-Auth': env.ADMIN_TOKEN } }), env)).json()
@@ -553,7 +553,7 @@ test('回归 Bug2：宝箱冷却中 nextAt 未到时不空发白跑 /task/info�
   assert.equal(r.state.nextCheckAt, chestNext, 'nextCheckAt 必须精确等于宝箱冷却结束时间（非整点）')
 })
 
-test('回归 Bug3：管理员 /api/accounts 下发字段与前端 renderStdCoin 一致，访客无 stdCoin', async () => {
+test('回归 Bug3：管理员 /api/accounts 下发字段与前端 renderStdCoin 一致，访客列表接口 401 关闭', async () => {
   const env = makeEnv()
   const tokenEnc = await __test.sealToken(env, 'std-token-abc')
   await __test.mutateAccounts(env, (s) => ({
@@ -573,8 +573,8 @@ test('回归 Bug3：管理员 /api/accounts 下发字段与前端 renderStdCoin 
   await env.STATE.put(`gsess:${sid}`, JSON.stringify({ userids: ['u100'], nicks: {}, profiles: {}, last: 'u100', exp: Date.now() + 1e6, createdAt: Date.now() }))
   const vRes = await worker.fetch(makeReq('/api/accounts', { headers: { Cookie: `kg_sess=${sid}` } }), env)
   const vData = await vRes.json()
-  assert.equal('stdCoin' in vData.accounts[0], false)
-  assert.equal(vData.accounts[0].stdCoinEnabled, false)
+  assert.equal(vRes.status, 401)
+  assert.equal(vData.ok, false)
 })
 
 test('回归 Bug5：手动与自动并发互斥——同账号锁冲突返回 409，不互相覆盖进度，锁最终释放', async () => {
@@ -593,8 +593,7 @@ test('回归 Bug5：手动与自动并发互斥——同账号锁冲突返回 40
       worker.fetch(makeReq('/api/std-coin/run', { method: 'POST', body: { userid: 'u100' }, headers: { 'X-Auth': env.ADMIN_TOKEN } }), env),
       worker.fetch(makeReq('/api/std-coin/run', { method: 'POST', body: { userid: 'u100' }, headers: { 'X-Auth': env.ADMIN_TOKEN } }), env),
     ])
-    assert.equal(r1.status, 200)
-    assert.equal(r2.status, 409, '并发第二个手动请求应被账号锁拦截返回 409')
+    assert.deepEqual([r1.status, r2.status].sort(), [200, 409], '并发两个手动请求应互斥为一个 200 一个 409（获得锁的顺序不限）')
     // 锁已释放：稍候第三次请求可以正常执行
     const r3 = await worker.fetch(makeReq('/api/std-coin/run', { method: 'POST', body: { userid: 'u100' }, headers: { 'X-Auth': env.ADMIN_TOKEN } }), env)
     assert.equal(r3.status, 200)

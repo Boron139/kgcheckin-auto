@@ -338,31 +338,27 @@ test('用户端金币接口：只能查看/执行自己已开启金币的账号'
   }
   const sessionOf = (res) => res.json()
 
-  // 未登录
+  // 未登录一律 401
   assert.equal((await worker.fetch(req('/api/coin/status?userid=u1'), env)).status, 401)
-  // 查看他人账号：403
-  const otherSt = await worker.fetch(req('/api/coin/status?userid=u2', { cookie: 's1' }), env)
-  assert.equal(otherSt.status, 403)
-  assert.match((await sessionOf(otherSt)).error, /无权/)
-  // 查看自己已开启金币账号：200 且带精简金币状态
-  const stRes = await worker.fetch(req('/api/coin/status?userid=u1', { cookie: 's1' }), env)
+  // 普通扫码会话 s1 即使存在也视为访客：查看/执行任何账号一律 401
+  for (const uid of ['u1', 'u2', 'u3']) {
+    assert.equal((await worker.fetch(req('/api/coin/status?userid=' + uid, { cookie: 's1' }), env)).status, 401)
+    assert.equal((await worker.fetch(req('/api/coin/run', { method: 'POST', cookie: 's1', body: { userid: uid } }), env)).status, 401)
+  }
+  // 管理员可查看任意账号：200 且带精简金币状态
+  const stRes = await worker.fetch(req('/api/coin/status?userid=u1', { headers: { 'X-Auth': 'test-admin-token-0001' } }), env)
   assert.equal(stRes.status, 200)
   const st = await sessionOf(stRes)
   assert.equal(st.coinEnabled, true)
   assert.equal(st.coin.balance, 300)
   assert.equal(st.coin.phase, 'daily')
   assert.equal(st.coin.welfareQueue, undefined)
-  // 管理员可查看任意账号
-  const admRes = await worker.fetch(req('/api/coin/status?userid=u2', { headers: { 'X-Auth': 'test-admin-token-0001' } }), env)
-  assert.equal(admRes.status, 200)
-  // 执行他人账号：403；自己未开启金币账号：400；自己已开启账号：200（无凭证只记录错误，不请求上游）
-  assert.equal((await worker.fetch(req('/api/coin/run', { method: 'POST', cookie: 's1', body: { userid: 'u2' } }), env)).status, 403)
-  assert.equal((await worker.fetch(req('/api/coin/run', { method: 'POST', cookie: 's1', body: { userid: 'u3' } }), env)).status, 400)
-  const runRes = await worker.fetch(req('/api/coin/run', { method: 'POST', cookie: 's1', body: { userid: 'u1' } }), env)
+  // 管理员执行：未开启金币账号 400；已开启账号 200（无凭证只记录错误，不请求上游）
+  assert.equal((await worker.fetch(req('/api/coin/run', { method: 'POST', headers: { 'X-Auth': 'test-admin-token-0001' }, body: { userid: 'u3' } }), env)).status, 400)
+  const runRes = await worker.fetch(req('/api/coin/run', { method: 'POST', headers: { 'X-Auth': 'test-admin-token-0001' }, body: { userid: 'u1' } }), env)
   assert.equal(runRes.status, 200)
   const runBody = await sessionOf(runRes)
   assert.equal(runBody.coin.balance, 300)
-  assert.equal(runBody.coin.welfareQueue, undefined)
   assert.match(runBody.coin.lastError, /凭证/)
 })
 

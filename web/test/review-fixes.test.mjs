@@ -4,6 +4,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { readFileSync } from 'node:fs'
+import vm from 'node:vm'
 import worker, { __test } from '../src/index.js'
 import { md5 } from '../src/md5.js'
 import { pickAvatar, getMyUserInfo } from '../src/kugou.js'
@@ -28,6 +29,8 @@ function makeEnv() {
     ACCT_KEY: Buffer.alloc(32, 7).toString('base64'),
   }
 }
+
+const ADMIN_H = { 'X-Auth': 'local-test-admin-token-0001' }
 
 function seedSession(kv, id, userids) {
   kv.map.set(`gsess:${id}`, JSON.stringify({
@@ -147,20 +150,24 @@ test('scheduled: 只有风控冷却中的账号时不写任何 KV（不拿锁）
   assert.equal(env.STATE.puts, 0)
 })
 
-test('/api/schedule: 普通扫码用户只能拿回自己那一行（不泄漏全站账号）', async () => {
+test('/api/schedule: 普通扫码会话返回 401，管理员可设置并拿到全部账号', async () => {
   const env = makeEnv()
   const today = __test.cnDate()
   seedAccounts(env, [account('u1', today), account('u2', today)])
   seedSession(env.STATE, 's1', ['u1'])
 
-  const res = await worker.fetch(makeReq('/api/schedule', {
+  const guestRes = await worker.fetch(makeReq('/api/schedule', {
     method: 'POST', cookie: 's1', body: { userid: 'u1', mode: 'default' },
+  }), env)
+  assert.equal(guestRes.status, 401)
+
+  const res = await worker.fetch(makeReq('/api/schedule', {
+    method: 'POST', headers: ADMIN_H, body: { userid: 'u1', mode: 'default' },
   }), env)
   assert.equal(res.status, 200)
   const body = await res.json()
   assert.equal(body.ok, true)
-  assert.deepEqual(body.accounts.map((a) => a.userid), ['u1'])
-  assert.ok(!JSON.stringify(body).includes('nick-u2'))
+  assert.deepEqual(body.accounts.map((a) => a.userid), ['u1', 'u2'])
 })
 
 test('/api/accounts: 今天有失败账号时 latestRun.conclusion 为 failed', async () => {
@@ -173,7 +180,10 @@ test('/api/accounts: 今天有失败账号时 latestRun.conclusion 为 failed', 
   seedAccounts(env, [acc])
   seedSession(env.STATE, 's1', ['u1'])
 
-  const res = await worker.fetch(makeReq('/api/accounts', { cookie: 's1' }), env)
+  const guestAcc = await worker.fetch(makeReq('/api/accounts', { cookie: 's1' }), env)
+  assert.equal(guestAcc.status, 401)
+
+  const res = await worker.fetch(makeReq('/api/accounts', { headers: ADMIN_H }), env)
   assert.equal(res.status, 200)
   const body = await res.json()
   assert.equal(body.latestRun.conclusion, 'failed')
@@ -182,7 +192,7 @@ test('/api/accounts: 今天有失败账号时 latestRun.conclusion 为 failed', 
 test('readState 损坏时返回 500 且带明确错误，而不是空列表', async () => {
   const env = makeEnv()
   env.STATE.map.set('accounts', '{broken json')
-  const res = await worker.fetch(makeReq('/api/session'), env)
+  const res = await worker.fetch(makeReq('/api/accounts', { headers: ADMIN_H }), env)
   assert.equal(res.status, 500)
   const body = await res.json()
   assert.match(String(body.error), /账号数据解析失败/)
@@ -218,27 +228,27 @@ test('signinStep: 广告领取返回 51002 也进入风控状态（不按普通�
   }
 })
 
-test('/api/resign: 用 lastManualAt 防连点，lastAt 不再误伤；30 秒内第二次 429', async () => {
+test('/api/resign: 普通扫码会话 401；管理员对未领满账号可正常触发补签', async () => {
   const env = makeEnv()
   const today = __test.cnDate()
   const acc = account('u1', today)
-  acc.checkin.lastAt = Date.now() // Cron 刚刚刷过 lastAt，但用户没点过
+  acc.checkin.claims = 8
+  acc.checkin.adTotal = 8
+  acc.checkin.quota = true
   seedAccounts(env, [acc])
   seedSession(env.STATE, 's1', ['u1'])
 
-  let res = await worker.fetch(makeReq('/api/resign', { method: 'POST', cookie: 's1', body: { userid: 'u1' } }), env)
-  assert.equal(res.status, 200)
-  let body = await res.json()
-  assert.equal(body.ok, true)
-  assert.equal(body.ticked, 1)
+  const guest = await worker.fetch(makeReq('/api/resign', { method: 'POST', cookie: 's1', body: { userid: 'u1' } }), env)
+  assert.equal(guest.status, 401)
 
-  res = await worker.fetch(makeReq('/api/resign', { method: 'POST', cookie: 's1', body: { userid: 'u1' } }), env)
-  assert.equal(res.status, 429)
-  body = await res.json()
-  assert.match(String(body.error), /刚刚才尝试过/)
+  const res = await worker.fetch(makeReq('/api/resign', { method: 'POST', headers: ADMIN_H, body: { userid: 'u1' } }), env)
+  assert.equal(res.status, 200)
+  const body = await res.json()
+  assert.equal(body.ok, true)
+  assert.equal(body.full, true)
 })
 
-test('/api/resign: 风控冷却期内非管理员直接 429，不打上游', async () => {
+test('/api/resign: 风控冷却期内普通扫码会话直接 401，不打上游', async () => {
   const env = makeEnv()
   const today = __test.cnDate()
   const acc = account('u1', today)
@@ -247,10 +257,16 @@ test('/api/resign: 风控冷却期内非管理员直接 429，不打上游', asy
   seedAccounts(env, [acc])
   seedSession(env.STATE, 's1', ['u1'])
 
-  const res = await worker.fetch(makeReq('/api/resign', { method: 'POST', cookie: 's1', body: { userid: 'u1' } }), env)
-  assert.equal(res.status, 429)
-  const body = await res.json()
-  assert.match(String(body.error), /风控冷却中/)
+  const realFetch = globalThis.fetch
+  let upstreamCalls = 0
+  globalThis.fetch = async () => { upstreamCalls++; throw new Error('不应触发上游') }
+  try {
+    const res = await worker.fetch(makeReq('/api/resign', { method: 'POST', cookie: 's1', body: { userid: 'u1' } }), env)
+    assert.equal(res.status, 401)
+    assert.equal(upstreamCalls, 0)
+  } finally {
+    globalThis.fetch = realFetch
+  }
 })
 
 test('mutateAccounts: 并发写不丢更新（账号锁生效）', async () => {
@@ -313,9 +329,11 @@ test('满员时已有账号仍可扫码重新登录，只有新账号会被 tota
     const env = makeEnv()
     env.STATE.map.set('guestcfg', JSON.stringify({ dailyLimit: 3, acctLimit: 2, totalLimit: 1, updatedAt: null }))
     seedAccounts(env, [account('u1', __test.cnDate())])
+    const guestQr = await worker.fetch(makeReq('/api/qr/status?key=k-anon'))
+    assert.equal(guestQr.status, 403, '访客扫码状态接口必须 403')
 
     scanUserid = 'u1'
-    let res = await worker.fetch(makeReq('/api/qr/status?key=k-existing'), env)
+    let res = await worker.fetch(makeReq('/api/qr/status?key=k-existing', { headers: ADMIN_H }), env)
     let body = await res.json()
     assert.equal(res.status, 200, '已退出但仍在名单里的账号重新扫码应放行')
     assert.equal(body.ok, true)
@@ -323,7 +341,7 @@ test('满员时已有账号仍可扫码重新登录，只有新账号会被 tota
     assert.equal(body.inList, true)
 
     scanUserid = 'u2'
-    res = await worker.fetch(makeReq('/api/qr/status?key=k-new'), env)
+    res = await worker.fetch(makeReq('/api/qr/status?key=k-new', { headers: ADMIN_H }), env)
     body = await res.json()
     assert.equal(res.status, 429)
     assert.equal(body.code, 'total_limit')
@@ -332,18 +350,57 @@ test('满员时已有账号仍可扫码重新登录，只有新账号会被 tota
   }
 })
 
-test('登录页扫码入口不会按 totalFull 提前拦截（否则退出后满员无法重登回原账号）', () => {
+test('登录页仅保留管理员口令入口（无访客扫码、公开统计与人数上限展示）', () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
-  const m = html.match(/async function enterScan\(\)[\s\S]*?\n}/)
-  assert.ok(m, '应存在 enterScan 函数')
-  assert.equal(/totalFull|refreshCapacity|showLimitDialog/.test(m[0]), false, 'enterScan 不能在前端提前拦截满员')
+  assert.match(html, /id="adminBox"/)
+  assert.match(html, /id="tokenInput"/)
+  assert.doesNotMatch(html, /id="scanBtn"/)
+  assert.doesNotMatch(html, /id="pubBar"/)
+  assert.doesNotMatch(html, /id="gateCap"/)
+  assert.doesNotMatch(html, /id="gateLogout"/)
+  assert.ok(!html.includes('enterScan'))
 })
 
-test('登录页展示当前人数上限，并说明满员不影响已登录过的账号', () => {
+test('后端已删除跨项目批量导入接口 /internal/import（404）', async () => {
+  const env = makeEnv()
+  const res = await worker.fetch(makeReq('/internal/import', {
+    method: 'POST', headers: { Authorization: 'Bearer local-test-sync-token-0001' }, body: { accounts: [] },
+  }), env)
+  assert.equal(res.status, 404)
+})
+
+test('前端脚本在 stub DOM 下执行：未登录只显示管理员口令框，不显示任何访客数据卡片', async () => {
   const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
-  assert.match(html, /id="gateCap"/)
-  assert.match(html, /function renderGateCapacity\(\)/)
-  assert.match(html, /当前人数上限 \$\{limit\} 人/)
-  assert.match(html, /已登录过的账号退出后仍可重新扫码登录/)
-  assert.match(html, /新用户暂时无法加入/)
+  const m = html.match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(m)
+  new vm.Script(m[1])
+
+  const elements = new Map()
+  const mkEl = () => ({
+    style: {}, value: '', textContent: '', innerHTML: '', className: '', hidden: true,
+    classList: { add() {}, remove() {}, toggle() {} },
+    setAttribute() {}, removeAttribute() {}, addEventListener() {}, scrollIntoView() {}, focus() {},
+    append() {}, appendChild() {}, querySelector: () => null, querySelectorAll: () => [],
+  })
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} }
+  const sandbox = {
+    console, setTimeout: (fn) => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    Date, Math, JSON, Number, String, Boolean, Array, Object, Promise, RegExp, Error, Set, Map,
+    document: {
+      getElementById: (id) => { if (!elements.has(id)) elements.set(id, mkEl()); return elements.get(id) },
+      querySelector: () => null, querySelectorAll: () => [], addEventListener() {},
+      createElement: () => mkEl(), createTextNode: (t) => ({ textContent: t }), body: mkEl(), documentElement: mkEl(),
+    },
+    sessionStorage: storage, localStorage: storage,
+    fetch: async () => ({ status: 200, json: async () => ({ ok: true, role: null, needAuth: true, version: 'test' }) }),
+    location: { href: 'https://example.test/', search: '', replace() {}, reload() {} },
+    navigator: {}, confirm: () => false, alert() {},
+    window: null,
+  }
+  sandbox.window = sandbox
+  vm.runInNewContext(m[1], sandbox)
+  await new Promise((r2) => setTimeout(r2, 80))
+  assert.equal(elements.get('gate').hidden, false, '未登录必须显示管理员登录卡片')
+  assert.equal(elements.get('app').hidden, true, '未登录不能进入账号管理主区')
+  assert.equal(elements.get('adminBox').hidden, false, '管理员口令输入框默认直接展开')
 })

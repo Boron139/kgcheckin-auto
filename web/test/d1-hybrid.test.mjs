@@ -1,5 +1,5 @@
 // 混合状态层（D1 + KV）回归测试：
-//   - 首次绑定 D1 自动从 KV 迁移 accounts / oplog / cron:beat，KV 原键保留
+//   - 初始化/清库后绝不从 KV 迁移旧 accounts / oplog（账号只认 D1）
 //   - mutateAccounts 只写变化的账号行；增删账号同步到 D1；锁释放
 //   - 并发 mutateAccounts 由 D1 条件锁串行化，不丢更新
 //   - scheduled 在 D1 模式下完全不再写 KV；非工作分钟不写 D1
@@ -33,14 +33,10 @@ function account(userid, extra = {}) {
   }
 }
 
-function makeD1Env({ accounts = [], updatedAt = null, source = null, extraKv = {} } = {}) {
+async function makeD1Env({ accounts = [], updatedAt = null, source = null, extraKv = {} } = {}) {
   __test.resetD1SchemaCache()
-  const kvMap = { ...extraKv }
-  if (accounts.length || updatedAt) {
-    kvMap.accounts = JSON.stringify({ accounts, updatedAt, source })
-  }
-  return {
-    STATE: new MemKV(kvMap),
+  const env = {
+    STATE: new MemKV({ ...extraKv }),
     DB: new MockD1(),
     ADMIN_TOKEN: 'local-test-admin-token-0001',
     SYNC_TOKEN: 'local-test-sync-token-0001',
@@ -48,6 +44,15 @@ function makeD1Env({ accounts = [], updatedAt = null, source = null, extraKv = {
     SIGNIN_CLAIMS: '1',
     SIGNIN_LIMIT: '16',
   }
+  if (accounts.length || updatedAt || source) {
+    await __test.mutateAccounts(env, (s) => ({
+      ...s,
+      accounts: accounts.map((a) => ({ ...a })),
+      ...(updatedAt ? { updatedAt } : {}),
+      ...(source ? { source } : {}),
+    }))
+  }
+  return env
 }
 
 function makeReq(path, { method = 'GET', body, cookie, headers = {} } = {}) {
@@ -61,55 +66,42 @@ function makeReq(path, { method = 'GET', body, cookie, headers = {} } = {}) {
   })
 }
 
-test('D1：首次绑定自动迁移 KV 里的 accounts / oplog / cron:beat，KV 原键保留', async () => {
-  const accounts = [
-    account('u1', { coinEnabled: true, coinMode: 'aggressive' }),
-    account('u2', { checkinAt: '07:30' }),
-  ]
+test('D1：绝不从 KV 迁移旧 accounts / oplog / cron:beat，清空后即空库不回灌', async () => {
+  const accounts = [account('u1'), account('u2')]
   const beat = JSON.stringify({ at: Date.now(), work: { at: new Date().toISOString(), ok: true } })
-  const oldLog = JSON.stringify([
-    { at: '2026-12-26T03:00:00.000Z', level: 'ok', kind: 'cfg', text: '新日志' },
-    { at: '2026-12-26T02:00:00.000Z', level: 'warn', kind: 'sign', text: '旧日志' },
-  ])
-  const env = makeD1Env({ accounts, updatedAt: '2026-12-26T02:00:14.002Z', source: 'checkin' })
-  env.STATE.map.set('oplog', oldLog)
-  env.STATE.map.set('cron:beat', beat)
+  const oldLog = JSON.stringify([{ at: '2026-12-26T03:00:00.000Z', level: 'ok', kind: 'cfg', text: '旧日志' }])
+  const env = {
+    STATE: new MemKV({
+      accounts: JSON.stringify({ accounts, updatedAt: '2026-12-26T02:00:14.002Z', source: 'checkin' }),
+      oplog: oldLog,
+      'cron:beat': beat,
+    }),
+    DB: new MockD1(),
+    ADMIN_TOKEN: 'local-test-admin-token-0001',
+    ACCT_KEY: Buffer.alloc(32, 7).toString('base64'),
+  }
+  __test.resetD1SchemaCache()
 
   const state = await __test.readState(env)
-  assert.equal(state.accounts.length, 2)
-  assert.equal(state.accounts[0].userid, 'u1')
-  assert.equal(state.accounts[0].coinEnabled, true)
-  assert.equal(state.accounts[1].checkinAt, '07:30')
-  assert.equal(state.updatedAt, '2026-12-26T02:00:14.002Z')
-  assert.equal(state.source, 'checkin')
+  assert.equal(state.accounts.length, 0, 'KV 里残留的旧账号绝不能被迁入 D1')
+  assert.equal(env.DB.rows('SELECT COUNT(*) AS n FROM accounts')[0].n, 0)
+  assert.equal(env.DB.rows('SELECT COUNT(*) AS n FROM oplog')[0].n, 0)
+  assert.notEqual(env.DB.meta('cron:beat'), beat)
+  assert.equal(env.DB.meta('migrate:kv'), null, '不再使用 migrate:kv 迁移标记')
 
-  // 双写确认：D1 有 2 行，KV 原键仍在（做备份）
-  assert.equal(env.DB.rows('SELECT COUNT(*) AS n FROM accounts')[0].n, 2)
-  assert.ok(env.STATE.map.has('accounts'))
-  assert.equal(env.DB.meta('cron:beat'), beat)
-
-  // 日志迁移后仍按最新在前读出
-  const logs = await __test.readLog(env)
-  assert.deepEqual(logs.map((e) => e.text), ['新日志', '旧日志'])
-
-  // 迁移完成后继续读不应重复插入
-  const again = await __test.readState(env)
-  assert.equal(again.accounts.length, 2)
-  assert.equal(env.DB.rows('SELECT COUNT(*) AS n FROM accounts')[0].n, 2)
-  assert.equal(env.DB.rows('SELECT COUNT(*) AS n FROM oplog')[0].n, 2)
-
-  // 新 isolate（缓存清空）再访问：走快速路径，只读一行 meta，不再执行建表 DDL（D1 会把 DDL 也算写入）
+  // 管理员正常新增账号后，新 isolate 冷启动只走 schema:ready 快速路径，不回读 KV
+  await __test.mutateAccounts(env, (s) => ({ ...s, accounts: [account('real1')] }))
   const ddlBefore = env.DB.ddl
   const writesBefore = env.DB.rowWrites
   __test.resetD1SchemaCache()
   const fresh = await __test.readState(env)
-  assert.equal(fresh.accounts.length, 2)
+  assert.deepEqual(fresh.accounts.map((a) => a.userid), ['real1'])
   assert.equal(env.DB.ddl, ddlBefore, 'schema 已就绪时不应再执行 CREATE TABLE')
   assert.equal(env.DB.rowWrites, writesBefore, '新 isolate 冷启动不应产生任何行写入')
 })
 
 test('D1：mutateAccounts 只写变化的账号行，锁用完释放', async () => {
-  const env = makeD1Env({ accounts: [account('u1'), account('u2'), account('u3')] })
+  const env = await makeD1Env({ accounts: [account('u1'), account('u2'), account('u3')] })
   assert.equal((await __test.readState(env)).accounts.length, 3) // 触发迁移
 
   const beforeRows = env.DB.rows('SELECT userid, data FROM accounts ORDER BY userid')
@@ -139,7 +131,7 @@ test('D1：mutateAccounts 只写变化的账号行，锁用完释放', async () 
 })
 
 test('D1：并发 mutateAccounts 由条件锁串行化，不丢更新', async () => {
-  const env = makeD1Env({ accounts: [account('u1'), account('u2')] })
+  const env = await makeD1Env({ accounts: [account('u1'), account('u2')] })
   await __test.readState(env)
   await Promise.all([
     __test.mutateAccounts(env, (s) => ({
@@ -158,8 +150,8 @@ test('D1：并发 mutateAccounts 由条件锁串行化，不丢更新', async ()
 })
 
 test('D1 scheduled：非工作分钟不写 D1 也不写 KV；工作分钟只写 D1，KV 零写入', async () => {
-  const env = makeD1Env({ accounts: [account('u1')] })
-  await __test.readState(env) // 迁移
+  const env = await makeD1Env({ accounts: [account('u1')] })
+  await __test.readState(env)
   const kvWritesBefore = env.STATE.puts + env.STATE.deletes
   const d1WritesBefore = env.DB.rowWrites
 
@@ -191,7 +183,7 @@ test('D1 scheduled：非工作分钟不写 D1 也不写 KV；工作分钟只写 
 })
 
 test('D1 oplog：追加超过 LOG_MAX 自动裁剪，最新在前', async () => {
-  const env = makeD1Env({ accounts: [account('u1')] })
+  const env = await makeD1Env({ accounts: [account('u1')] })
   await __test.readState(env)
   for (let i = 0; i < 125; i++) {
     await __test.appendLog(env, { kind: 'test', level: 'info', text: 'log-' + i, meta: { i } })
@@ -205,10 +197,18 @@ test('D1 oplog：追加超过 LOG_MAX 自动裁剪，最新在前', async () => 
 })
 
 test('D1：/api/session 与 /api/logs 走 D1 状态正常返回', async () => {
-  const env = makeD1Env({ accounts: [account('u1'), account('u2')] })
-  let res = await worker.fetch(makeReq('/api/session'), env)
+  const env = await makeD1Env({ accounts: [account('u1'), account('u2')] })
+  const guestRes = await worker.fetch(makeReq('/api/session'), env)
+  assert.equal(guestRes.status, 200)
+  const gs = await guestRes.json()
+  assert.equal(gs.role, null)
+  assert.equal(gs.needAuth, true)
+  assert.equal(gs.capacity, undefined)
+
+  let res = await worker.fetch(makeReq('/api/session', { headers: { 'X-Auth': 'local-test-admin-token-0001' } }), env)
   assert.equal(res.status, 200)
   const s = await res.json()
+  assert.equal(s.role, 'admin')
   assert.equal(s.capacity.totalUsed, 2)
 
   res = await worker.fetch(makeReq('/api/logs', { headers: { 'X-Auth': 'local-test-admin-token-0001' } }), env)
@@ -234,7 +234,7 @@ test('D1：金币独立推进跑完后释放 cron:lock（meta 变回 0）', asyn
   try {
     const d = __test.cnDate()
     const now = Date.now()
-    const env = makeD1Env()
+    const env = await makeD1Env()
     const tokenEnc = await __test.sealToken(env, 'tk')
     const coinAcc = {
       userid: 'coin1',
@@ -246,9 +246,9 @@ test('D1：金币独立推进跑完后释放 cron:lock（meta 变回 0）', asyn
       checkin: { ...__test.emptyCheckin(d), listen: 1, done: true, lastAt: now },
       coin: { date: d, phase: 'daily', before: 1000, balance: 1000, nextAt: 0, updatedAt: 0, lastRunAt: 0 },
     }
-    env.STATE.map.set('accounts', JSON.stringify({ accounts: [coinAcc], updatedAt: null, source: null }))
+    await __test.mutateAccounts(env, (s) => ({ ...s, accounts: [coinAcc] }))
     env.COIN_DELAY_MS = '0'
-    await __test.readState(env) // 迁移到 D1
+    await __test.readState(env)
     const base = new Date(now + 8 * 3600 * 1000)
     const at = Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate(), base.getUTCHours(), 1, 0)
     let pending = null

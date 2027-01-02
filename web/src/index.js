@@ -321,11 +321,9 @@ async function maybeRenewSession(request, env, session) {
 
 /** 当前请求的身份：admin / user / null（管理员也带会话，方便显示自己验证过哪些账号） */
 async function whoami(request, env) {
-  const session = await loadIdSession(request, env)
-  // 带着 X-Auth 来的管理请求统一走失败锁定，防止在 /api/accounts 上无限猜口令
-  const gate = await adminGuard(request, env, { countFailures: !session })
-  if (gate.admin) return { role: 'admin', session }
-  if (session) return { role: 'user', session }
+  // 已关闭访客/扫码用户登录：任何 kg_sess 身份会话均不授予权限，仅管理员口令通过
+  const gate = await adminGuard(request, env, { countFailures: true })
+  if (gate.admin) return { role: 'admin', session: null }
   return { role: null, session: null }
 }
 
@@ -2401,30 +2399,29 @@ export default {
         return json({ ok: true, now: Date.now(), items })
       }
 
-      /* ---------- 当前身份 + 公共统计（登录页 / 启动时用） ---------- */
+      /* ---------- 当前身份（仅管理员返回管理信息；访客只返回未登录标记） ---------- */
       if (path === '/api/session') {
         const me = await whoami(request, env)
+        const coinMode = String((env && env.COIN_MODE) || 'standard') === 'aggressive' ? 'aggressive' : 'standard'
+        if (me.role !== 'admin') {
+          return json({ ok: true, version: APP_VERSION, role: null, needAuth: true, coinMode })
+        }
         const state = await readState(env)
         const cfg = await readGuestConfig(env)
         const totalUsed = state.accounts.length
         const totalLimit = cfg.totalLimit
-        const body = {
+        return json({
           ok: true,
           version: APP_VERSION,
-          coinMode: String((env && env.COIN_MODE) || 'standard') === 'aggressive' ? 'aggressive' : 'standard',
-          role: me.role,
-          claimed: claimedList(me.session, state),
-          public: publicStats(state),
+          coinMode,
+          role: 'admin',
           capacity: {
             totalLimit,
             totalUsed,
             totalLeft: Math.max(0, totalLimit - totalUsed),
             totalFull: totalUsed >= totalLimit,
           },
-        }
-        if (me.role === 'user') body.quota = await readAddQuota(env, clientIp(request), 'user', state)
-        const cookie = await maybeRenewSession(request, env, me.session)
-        return json(body, 200, cookie ? { 'Set-Cookie': cookie } : {})
+        })
       }
 
       /* ---------- 管理员口令 ---------- */
@@ -2516,6 +2513,8 @@ export default {
       /* ---------- 扫码：生成二维码 ---------- */
       if (path === '/api/qr/new') {
         if (request.method !== 'POST') return bad('method not allowed', 405)
+        const gate = await adminGuard(request, env)
+        if (!gate.admin) return adminDenied(gate, '仅管理员可扫码添加账号')
         if (qrRateLimited('qrnew', clientIp(request), 20)) {
           return json({ ok: false, error: '操作过于频繁，请稍后再试' }, 429)
         }
@@ -2523,11 +2522,13 @@ export default {
         return json({ ok: true, key, svg: qrSvg(qrUrl) })
       }
 
-      /* ---------- 扫码：查询状态 ---------- */
+      /* ---------- 扫码：查询状态（仅管理员；status=4 生成一次性入库凭证） ---------- */
       if (path === '/api/qr/status') {
+        const gate = await adminGuard(request, env)
+        if (!gate.admin) return adminDenied(gate, '仅管理员可查询扫码状态')
         const key = url.searchParams.get('key')
         if (!key) return bad('缺少 key')
-        if (qrRateLimited('qrstat', clientIp(request), 90)) {
+        if (qrRateLimited('qrst', clientIp(request), 90)) {
           return json({ ok: false, error: '查询过于频繁，请稍后再试' }, 429)
         }
         const st = await checkQrKey(key)
@@ -2537,19 +2538,13 @@ export default {
 
         const userid = String(st.userid)
         const nickname = st.nickname || ''
-        const ip = clientIp(request)
-        // 这里只是用管理员口令做配额豁免，失败不计入锁定：游客请求也会带一个
-        // 可能已过期的 X-Auth，不能因此把整个 IP 锁死。
-        const admin = await isAdmin(request, env)
-
         const state = await readState(env)
         const acc = state.accounts.find((a) => String(a.userid) === userid)
         const inList = Boolean(acc)
         const needsRelogin = acc ? RELOGIN_RE.test(String(acc.error || '')) : false
-        const quota = await readAddQuota(env, ip, admin ? 'admin' : 'user', state)
+        const ip = clientIp(request)
+        const quota = await readAddQuota(env, ip, 'admin', state)
 
-        // 总账号上限：只拦新增账号，已有账号重新扫码更新凭证不受影响。
-        // 在扣扫码次数之前判断，避免满员时白白消耗访客额度。
         if (!inList && quota.totalFull) {
           return json(
             {
@@ -2564,70 +2559,13 @@ export default {
           )
         }
 
-        // 防刷：单 IP 每天扫码验证次数有上限（管理员不计数）
-        if (!admin) {
-          const claim = await readClaimLeft(env, ip)
-          if (claim.left <= 0) {
-            return json(
-              { ok: false, error: `今日扫码次数已达上限（每天 ${claim.limit} 次），明天再来`, claim },
-              429
-            )
-          }
-          await noteClaim(env, ip)
-        }
-
-        // 身份会话：已有就追加 userid，没有就新建。会话里只有 userid、昵称和资料，没有 token。
-        const now = Date.now()
-        let session = await loadIdSession(request, env)
-        if (!session) {
-          session = { id: crypto.randomUUID(), userids: [], nicks: {}, profiles: {}, last: '', createdAt: now, exp: 0 }
-        }
-        if (!session.userids.includes(userid)) session.userids.push(userid)
-        if (nickname) session.nicks[userid] = nickname
-
-        // 顺手抓一次账号资料（头像 / 听歌等级 / 听歌时长），失败不影响登录
         let profile = null
         try {
           profile = await fetchProfile({ token: st.token, userid, nickname, qrRaw: st.raw })
         } catch {
-          // 资料拿不到就只记 userid，页面显示"暂无资料"
+          // 资料拿不到不阻塞添加
         }
-        if (profile) {
-          session.profiles[userid] = profile
-          if (profile.nickname) session.nicks[userid] = profile.nickname
-        }
-        // 最近一次扫码的账号就是「我的」页里的当前账号
-        session.last = userid
-        session.exp = now + ID_SESSION_TTL * 1000
-        await env.STATE.put(
-          idSessionKey(session.id),
-          JSON.stringify({
-            userids: session.userids,
-            nicks: session.nicks,
-            profiles: session.profiles,
-            last: session.last,
-            createdAt: session.createdAt,
-            exp: session.exp,
-          }),
-          { expirationTtl: ID_SESSION_TTL }
-        )
-
-        // 一次性凭证：只有点「加入自动签到」时才会被 commit 用掉
-        const sid = crypto.randomUUID()
-        await env.STATE.put(
-          sessionKey(sid),
-          JSON.stringify({
-            userid,
-            tokenEnc: await sealToken(env, st.token),
-            nickname,
-            // 头像随一次性凭证带过去，点「加入签到」时写进账号记录，签到面板才能显示真实头像
-            avatar: (profile && profile.avatar) || '',
-            at: now,
-          }),
-          { expirationTtl: SESSION_TTL }
-        )
-
-        // 认领记录只给管理员看
+        const now = Date.now()
         if (acc) {
           try {
             await patchAccountMeta(env, userid, {
@@ -2635,31 +2573,43 @@ export default {
               claims: (Number(acc.claims) || 0) + 1,
             })
           } catch {
-            // 元数据写失败不影响登录
+            // 元数据写失败不影响入库
           }
         }
 
-        return json(
-          {
-            ok: true,
-            status: 4,
+        // 一次性凭证：点「加入签到」时由管理员 commit 消费
+        const sid = crypto.randomUUID()
+        await env.STATE.put(
+          sessionKey(sid),
+          JSON.stringify({
             userid,
+            tokenEnc: await sealToken(env, st.token),
             nickname: (profile && profile.nickname) || nickname,
-            sessionId: sid,
-            inList,
-            needsRelogin,
-            profile,
-            claimed: claimedList(session, state),
-            quota,
-          },
-          200,
-          { 'Set-Cookie': idSessionCookie(session.id, request) }
+            avatar: (profile && profile.avatar) || '',
+            at: now,
+          }),
+          { expirationTtl: SESSION_TTL }
         )
+
+        return json({
+          ok: true,
+          status: 4,
+          userid,
+          nickname: (profile && profile.nickname) || nickname,
+          sessionId: sid,
+          inList,
+          needsRelogin,
+          profile,
+          claimed: [],
+          quota,
+        })
       }
 
-      /* ---------- 加入签到列表 ---------- */
+      /* ---------- 加入签到列表（仅管理员） ---------- */
       if (path === '/api/commit') {
         if (request.method !== 'POST') return bad('method not allowed', 405)
+        const gate = await adminGuard(request, env)
+        if (!gate.admin) return adminDenied(gate, '仅管理员可添加账号到签到列表')
 
         const { sessionId } = await request.json().catch(() => ({}))
         if (!sessionId) return bad('缺少 sessionId')
@@ -2670,22 +2620,17 @@ export default {
         let cred
         try { cred = JSON.parse(raw) } catch { cred = null }
         if (!cred || !cred.userid || (!cred.token && !cred.tokenEnc)) return bad('扫码凭证无效，请重新扫码', 410)
-        // 兼容旧数据（明文 token）与新数据（加密 token）
         let rawToken = cred.token || ''
         if (cred.tokenEnc) rawToken = await openToken(env, cred.tokenEnc)
         if (!rawToken) return bad('扫码凭证已失效，请重新扫码', 410)
         cred = { ...cred, token: rawToken }
-        const adminGate = await adminGuard(request, env)
-        const admin = adminGate.admin
-        // 在合并前判断：这个账号是不是本来就在列表里（决定页面显示"新增"还是"更新登录"）
+
+        const ip = clientIp(request)
         const prevState = await readState(env)
         assertStateWritable(prevState)
         const existedBefore = prevState.accounts.some((a) => String(a.userid) === String(cred.userid))
 
-        // 配额：重复扫已有账号（全局已存在或本 IP 已加过）只算更新，不占额度
-        const ip = clientIp(request)
-        const q = await readAddQuota(env, ip, admin ? 'admin' : 'user', prevState)
-        // 总账号上限是全局硬上限：管理员也不能突破；已有账号重新扫码只更新凭证。
+        const q = await readAddQuota(env, ip, 'admin', prevState)
         if (!existedBefore && q.totalFull) {
           return json(
             {
@@ -2699,24 +2644,7 @@ export default {
             429
           )
         }
-        const addedByIp = admin ? [] : await readAddedAccounts(env, ip)
-        const isRepeat = existedBefore || addedByIp.includes(String(cred.userid))
-        if (!admin && !isRepeat) {
-          if (q.left <= 0) {
-            return json(
-              { ok: false, error: `今日加号次数已用完（每天 ${q.dailyLimit} 次），明天再来`, quota: q },
-              429
-            )
-          }
-          if (q.acctLeft <= 0) {
-            return json(
-              { ok: false, error: `当前网络已添加过 ${q.acctLimit} 个账号，无法再加新账号`, quota: q },
-              429
-            )
-          }
-        }
 
-        // 凭证直接加密存进账号记录，不再进 Actions：Worker 自己就能签到
         const tokenEnc = await sealToken(env, cred.token)
         let up
         try {
@@ -2725,12 +2653,11 @@ export default {
             nickname: cred.nickname,
             avatar: cred.avatar || '',
             tokenEnc,
-            addedBy: admin ? 'admin' : 'user',
+            addedBy: 'admin',
           })
         } catch (e) {
-          // 预检后可能有并发请求抢走最后一个名额；upsertAccount 在锁内会再检查一次。
           if (e && e.code === 'total_limit') {
-            const latest = await readAddQuota(env, ip, admin ? 'admin' : 'user')
+            const latest = await readAddQuota(env, ip, 'admin')
             return json(
               {
                 ok: false,
@@ -2750,30 +2677,19 @@ export default {
         }
         await env.STATE.delete(sessionKey(sessionId))
 
-        // 立刻把这个账号推进两步（听歌 + 领 1 次），页面几秒内就能看到"今日已签"，
-        // 剩下 7 次由 Cron 每 5 分钟接着领满。
         let tick = null
         try {
           tick = await runSigninTick(env, { only: String(cred.userid), maxClaims: 1, src: 'commit' }, up.state)
         } catch {
-          // 签到失败不影响"已加入"这个结果，失败原因会落在账号状态里
+          // 签到失败不影响已加入结果
         }
 
         await appendLog(env, {
           kind: 'acct',
           level: 'ok',
-          text: `${admin ? '管理员' : '扫码用户'}${existedBefore ? '更新了账号' : '加入账号'} ${cred.nickname || cred.userid}`,
-          meta: { userid: String(cred.userid), existed: existedBefore, by: admin ? 'admin' : 'user', ip },
+          text: `管理员${existedBefore ? '更新了账号' : '加入账号'} ${cred.nickname || cred.userid}`,
+          meta: { userid: String(cred.userid), existed: existedBefore, by: 'admin', ip },
         })
-
-        // 新增才扣额度；更新凭证不扣
-        if (!admin && !isRepeat) {
-          try {
-            await noteAdd(env, ip, cred.userid)
-          } catch {
-            // 计数写失败不影响本次添加
-          }
-        }
 
         return json({
           ok: true,
@@ -2781,7 +2697,7 @@ export default {
           nickname: cred.nickname,
           existed: existedBefore,
           tick,
-          quota: await readAddQuota(env, ip, admin ? 'admin' : 'user', up.state),
+          quota: await readAddQuota(env, ip, 'admin', up.state),
         })
       }
 
@@ -2847,14 +2763,8 @@ export default {
         const userid = String(body?.userid || '').trim()
         if (!userid) return bad('缺少 userid')
 
-        // 管理员能删任何账号；扫码用户只能删自己验证过的账号（删除即不可恢复）
-        const session = await loadIdSession(request, env)
-        // 没有会话的人才把错误口令计入锁定；已登录游客携带的过期管理员口令不算。
-        const adminGate = await adminGuard(request, env, { countFailures: !session })
-        const admin = adminGate.admin
-        if (!admin && !(session && session.userids.includes(userid))) {
-          return bad('只能移除你自己扫码登录的账号', 403)
-        }
+        const adminGate = await adminGuard(request, env)
+        if (!adminGate.admin) return adminDenied(adminGate, '仅管理员可删除账号')
 
         let target = null
         try {
@@ -2874,87 +2784,23 @@ export default {
           throw e
         }
 
-        if (!target) {
-          // 账号不在签到列表但属于当前扫码会话：允许从自己的「已验证列表」里摘掉
-          if (!admin && session) {
-            const nick = session.nicks[userid] || ''
-            const rest = session.userids.filter((u) => u !== userid)
-            const nicks = { ...session.nicks }
-            const profiles = { ...session.profiles }
-            delete nicks[userid]
-            delete profiles[userid]
-            await env.STATE.put(
-              idSessionKey(session.id),
-              JSON.stringify({
-                userids: rest,
-                nicks,
-                profiles,
-                last: session.last === userid ? rest[0] || '' : session.last,
-                createdAt: session.createdAt,
-                exp: session.exp,
-              }),
-              { expirationTtl: ID_SESSION_TTL }
-            )
-            return json({ ok: true, userid, nickname: nick, sessionOnly: true })
-          }
-          return bad('该账号不在列表中', 404)
-        }
-
-        // 凭证也在 KV 里，Worker 自己就能删干净：丢一条记录 = 不再签到、页面也不再显示
-        // （账号已在上面的 mutateAccounts 里删掉）
-
-        // 扫码用户删完自己的账号，会话里也要摘掉，否则刷新后还会挂在"已验证列表"里
-        if (!admin && session) {
-          const rest = session.userids.filter((u) => u !== userid)
-          const nicks = { ...session.nicks }
-          const profiles = { ...session.profiles }
-          delete nicks[userid]
-          delete profiles[userid]
-          await env.STATE.put(
-            idSessionKey(session.id),
-            JSON.stringify({
-              userids: rest,
-              nicks,
-              profiles,
-              last: session.last === userid ? rest[0] || '' : session.last,
-              createdAt: session.createdAt,
-              exp: session.exp,
-            }),
-            { expirationTtl: ID_SESSION_TTL }
-          )
-        }
+        if (!target) return bad('该账号不在列表中', 404)
 
         await appendLog(env, {
           kind: 'acct',
           level: 'warn',
-          text: `${admin ? '管理员' : '扫码用户'}删除账号 ${target.nickname || userid}`,
-          meta: { userid, by: admin ? 'admin' : 'guest' },
+          text: `管理员删除账号 ${target.nickname || userid}`,
+          meta: { userid, by: 'admin' },
         })
 
         return json({ ok: true, userid, nickname: target.nickname || '' })
       }
 
-      /* ---------- 退出扫码登录 ---------- */
+      /* ---------- 退出管理员 ---------- */
       if (path === '/api/logout') {
         if (request.method !== 'POST') return bad('method not allowed', 405)
-        const id = readCookie(request, COOKIE_NAME)
-        // 只注销确实存在的会话，避免任意伪造 Cookie 触发 KV 写入（写额度 DoS）。
-        const existing = id ? await env.STATE.get(idSessionKey(id)) : null
-        if (id && existing) {
-          const now = Date.now()
-          // 1) 注销标记（独立键）：读会话时先看它，所以就算下面这次改写还没生效、旧值被读到，也会被拦住
-          await env.STATE.put(revokedKey(id), String(now), { expirationTtl: ID_SESSION_TTL })
-          // 2) 把原会话键改写成"已注销"，1 小时后自然过期（不直接 delete，删除的全球生效更慢）
-          await env.STATE.put(
-            idSessionKey(id),
-            JSON.stringify({ revoked: true, userids: [], nicks: {}, createdAt: now, exp: now }),
-            { expirationTtl: REVOKED_TTL }
-          )
-        }
         return json({ ok: true }, 200, {
           'Set-Cookie': clearIdSessionCookie(request),
-          // 兜底：万一 Set-Cookie 没被浏览器接受，让浏览器把本源 Cookie 全清一遍（本域只有会话 Cookie）
-          'Clear-Site-Data': '"cookies"',
         })
       }
 
@@ -2969,14 +2815,7 @@ export default {
         if (!body) return bad('请求体不是合法 JSON')
         const all = Boolean(body.all)
         const userid = String(body.userid || '').trim()
-        if (all && !admin) return bad('只有管理员可以批量设置全部账号', 403)
         if (!all && !userid) return bad('需要 userid 或 all=true')
-        if (!admin) {
-          if (!me.session || !me.session.userids.includes(userid)) {
-            return bad('只能设置自己扫码验证过的账号', 403)
-          }
-          if (body.runNow) return bad('只有管理员可以立即签到', 403)
-        }
 
         let mode = String(body.mode || '').trim().toLowerCase()
         if (!mode) {
@@ -3058,7 +2897,6 @@ export default {
         } else {
           changeText = all ? '全部账号恢复默认（每天 00:00 起）' : `${nick} 恢复默认（每天 00:00 起）`
         }
-        if (!admin) changeText = `扫码用户 ${changeText}`
         await appendLog(env, {
           kind: 'cfg',
           level: 'ok',
@@ -3075,8 +2913,7 @@ export default {
           },
         })
 
-        // 普通扫码用户只回自己这一行；不能把全站账号的 userid / 昵称带出去
-        const visibleAccounts = admin ? accounts : accounts.filter((a) => String(a.userid) === userid)
+        const visibleAccounts = accounts
         return json({
           ok: true,
           mode,
@@ -3358,9 +3195,7 @@ export default {
         const body = await request.json().catch(() => null)
         const userid = String(body?.userid || '').trim()
         if (!userid) return bad('缺少 userid')
-        if (!admin && (!me.session || !me.session.userids.includes(userid))) {
-          return bad('只能补签自己扫码验证过的账号', 403)
-        }
+
 
         const state = await readState(env)
         assertStateWritable(state)
@@ -3375,16 +3210,7 @@ export default {
           return json({ ok: true, full: true, userid, message: '今日已领满，无需补签' })
         }
         if (prev && prev.authInvalid) return json({ ok: false, userid, error: RELOGIN_MSG }, 409)
-        // 风控冷却期内非管理员不再打上游（避免反复触发风控）；管理员可以强制重试
-        if (!admin && prev && prev.risk && Number(prev.nextRetryAt || 0) > Date.now()) {
-          const mins = Math.ceil((Number(prev.nextRetryAt) - Date.now()) / 60000)
-          return json({ ok: false, userid, error: `风控冷却中，请先在酷狗概念版完成验证，约 ${mins} 分钟后再试` }, 429)
-        }
-        // 扫码用户防连点：同一账号 30 秒内只允许一次手动触发；管理员不受限
-        if (!admin && prev && Date.now() - Number(prev.lastManualAt || 0) < 30 * 1000) {
-          return json({ ok: false, userid, error: '刚刚才尝试过，请 30 秒后再试' }, 429)
-        }
-
+        // 仅管理员手动补签；上游风控状态由 runSigninTick 自身策略处理
         // runSigninTick 的 only 分支会先清掉「失败提前 done」的标记，再不受签到时间限制地补一次
         const r = await runSigninTick(env, { only: userid, maxClaims: 1, limit: 1, src: 'manual', manual: true })
         const after = await readState(env)
@@ -3622,29 +3448,15 @@ export default {
       /* ---------- 账号列表 ---------- */
       if (path === '/api/accounts') {
         const me = await whoami(request, env)
-        if (!me.role) return bad('请先扫码登录', 401)
+        if (!me.role) return bad('请先使用管理员口令登录', 401)
 
         const [state, beatRaw] = await Promise.all([
           readState(env),
           readCronBeatRaw(env),
         ])
-        const quota = await readAddQuota(env, clientIp(request), me.role, state)
-        const cookie = await maybeRenewSession(request, env, me.session)
-        // 登录状态下自动刷新「我的」页资料（超过间隔才真正请求上游）
-        if (me.role === 'user' && me.session) {
-          try {
-            await refreshSessionProfiles(env, me.session, state)
-          } catch {
-            // 资料刷新失败不影响账号列表
-          }
-        }
-        // 签到面板要显示真实头像：给缺头像的账号补拉一次（最多 2 个，失败隔 24 小时再试）
-        // 扫码用户只补自己名下账号，不替别人的账号打上游
+        const quota = await readAddQuota(env, clientIp(request), 'admin', state)
         try {
-          const skip = me.role === 'user' && me.session
-            ? new Set(state.accounts.map((a) => String(a.userid)).filter((id) => !me.session.userids.includes(id)))
-            : null
-          await refreshAccountAvatars(env, state, { limit: 2, skip })
+          await refreshAccountAvatars(env, state, { limit: 2 })
         } catch {
           // 头像补拉失败不影响账号列表
         }
@@ -3662,78 +3474,28 @@ export default {
         // 最近一轮定时签到摘要（来自每小时一次的 cron:beat；没有就是 null）
         const cronLast = parseCronBeat(beatRaw).work
 
-        // 签到面板头像：优先用账号记录里存的头像，旧数据没有就借用会话资料里的头像
-        const sessionProfiles = (me.session && me.session.profiles) || {}
-        const withAvatar = (a) => {
-          const p = sessionProfiles[String(a.userid)]
-          const avatar = a.avatar || (p && p.avatar) || ''
-          return avatar ? { ...a, avatar } : a
-        }
-        let accounts = state.accounts.map(stripSecret).map(withAvatar).map((a) => {
+        const accounts = state.accounts.map(stripSecret).map((a) => {
           const scEnabled = stdCoinEnabledFor(env, a)
           return {
             ...a,
             coinEnabled: coinEnabledFor(env, a),
             coinMode: coinModeFor(env, a),
             stdCoinEnabled: scEnabled,
-            // 管理员与普通展示统一用精简投影（chestCount/mealCount/rounds 与前端卡片字段一致）；
-            // 访客随后经 stripAdminFields 把 stdCoinEnabled 置 false 且删除 stdCoin，不泄露
             stdCoin: publicStdCoinState(a.stdCoin, scEnabled),
           }
         })
-        if (me.role !== 'admin') {
-          const mine = new Set(me.session.userids)
-          accounts = accounts.filter((a) => mine.has(String(a.userid))).map((a) => stripAdminFields(a, env))
-        }
 
-        return json(
-          {
-            ok: true,
-            role: me.role,
-            accounts,
-            updatedAt: state.updatedAt,
-            source: state.source || null,
-            claimed: claimedList(me.session, state),
-            latestRun: run,
-            cronLast,
-            quota,
-          },
-          200,
-          cookie ? { 'Set-Cookie': cookie } : {}
-        )
-      }
-
-      /* ---------- 一次性迁移：把旧 Actions 里的 USERINFO 凭证导入（Bearer SYNC_TOKEN） ---------- */
-      if (path === '/internal/import') {
-        const token = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '')
-        if (!env.SYNC_TOKEN || !(await timingSafeEqual(token, env.SYNC_TOKEN))) return bad('forbidden', 403)
-
-        const body = await request.json().catch(() => null)
-        if (!body || !Array.isArray(body.accounts)) return bad('accounts 必须是数组')
-
-        const done = []
-        for (const item of body.accounts) {
-          const userid = String(item?.userid ?? '').trim()
-          const tk = String(item?.token ?? '').trim()
-          if (!userid || !tk) {
-            done.push({ userid, ok: false, error: '缺少 userid 或 token' })
-            continue
-          }
-          try {
-            const tokenEnc = await sealToken(env, tk)
-            const { existed } = await upsertAccount(env, {
-              userid,
-              nickname: item?.nickname ? String(item.nickname) : '',
-              tokenEnc,
-              addedBy: 'import',
-            })
-            done.push({ userid, ok: true, existed })
-          } catch (e) {
-            done.push({ userid, ok: false, error: (e && e.message) || '写入失败' })
-          }
-        }
-        const state = await readState(env)
-        return json({ ok: true, imported: done.filter((d) => d.ok).length, details: done, total: state.accounts.length })
+        return json({
+          ok: true,
+          role: 'admin',
+          accounts,
+          updatedAt: state.updatedAt,
+          source: state.source || null,
+          claimed: [],
+          latestRun: run,
+          cronLast,
+          quota,
+        })
       }
 
       /* ---------- 手动签到 / 凭证自检（SYNC_TOKEN 或管理员） ---------- */
@@ -3863,14 +3625,12 @@ async function d1BatchChunks(db, stmts, size = 50) {
 }
 
 async function initD1(env, db) {
-  // 快速路径：表结构和 KV→D1 迁移都已完成时（migrate:kv 已写入认领 token），
-  // 每个新 isolate 只读这一行 meta 就直接返回，不再执行 DDL / 种子写入。
-  // （D1 的 CREATE TABLE IF NOT EXISTS 也会计入 rows written，Cron 每次冷启动都跑会很浪费额度。）
+  // 仅初始化表结构；已彻底移除 KV→D1 账号/日志迁移逻辑，清空数据库后绝不会有旧账号被迁回
   try {
-    const ready = await db.prepare("SELECT value FROM meta WHERE key='migrate:kv'").first()
-    if (ready && ready.value && String(ready.value) !== '0') return
+    const ready = await db.prepare("SELECT value FROM meta WHERE key='schema:ready'").first()
+    if (ready && String(ready.value) === '1') return
   } catch {
-    // meta 表还不存在：本地首次运行或全新数据库，继续走完整建表流程
+    // meta 表尚未创建
   }
   await db.batch(D1_SCHEMA_STMTS.map((sql) => db.prepare(sql)))
   await db.batch([
@@ -3878,80 +3638,8 @@ async function initD1(env, db) {
     db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES ('accounts:source', '')"),
     db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES ('accounts:lock', '0')"),
     db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES ('cron:lock', '0')"),
-    db.prepare("INSERT OR IGNORE INTO meta(key, value) VALUES ('migrate:kv', '0')"),
+    db.prepare("INSERT OR REPLACE INTO meta(key, value) VALUES ('schema:ready', '1')"),
   ])
-  const cntRow = await db.prepare('SELECT COUNT(*) AS n FROM accounts').first()
-  if (Number(cntRow && cntRow.n) > 0) {
-    // D1 里已有账号数据，不需要从 KV 迁移；把标记置为非 0，后续 isolate 走快速路径
-    await db.prepare("UPDATE meta SET value='skip' WHERE key='migrate:kv' AND value='0'").run()
-    return
-  }
-  // 首次绑定 D1 且表为空：把 KV 里已有的旧状态一次性搬过来（KV 原键保留做备份，不删）。
-  // 条件更新抢占迁移权，避免多个 isolate 同时冷启动时把旧日志重复搬两遍。
-  const claim = await db.prepare(
-    "UPDATE meta SET value=? WHERE key='migrate:kv' AND value='0'"
-  ).bind(crypto.randomUUID()).run()
-  if (!claim || !claim.meta || Number(claim.meta.changes) !== 1) return
-  try {
-    await migrateKvStateToD1(env, db)
-  } catch (e) {
-    await db.prepare("UPDATE meta SET value='0' WHERE key='migrate:kv'").run().catch(() => {})
-    throw e
-  }
-}
-
-async function migrateKvStateToD1(env, db) {
-  const kv = env && env.STATE
-  if (!kv || typeof kv.get !== 'function') return
-  const raw = await kv.get('accounts').catch(() => null)
-  if (!raw) return
-  let parsed
-  try {
-    parsed = JSON.parse(raw)
-  } catch {
-    throw new Error('账号数据解析失败（KV accounts 键损坏），无法迁移到 D1；请先修复 KV 中的 accounts 键')
-  }
-  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.accounts)) {
-    throw new Error('账号数据格式异常（KV accounts 键），无法迁移到 D1；请先修复 KV 中的 accounts 键')
-  }
-  const stmts = []
-  for (const a of parsed.accounts) {
-    if (!a || a.userid == null) continue
-    stmts.push(
-      db.prepare('INSERT OR IGNORE INTO accounts(userid, data, added_at) VALUES (?, ?, ?)').bind(
-        String(a.userid), JSON.stringify(a), String(a.addedAt || '')
-      )
-    )
-  }
-  const metaUpsert = (k, v) => db.prepare('INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value').bind(k, String(v))
-  if (parsed.updatedAt) stmts.push(metaUpsert('accounts:updatedAt', parsed.updatedAt))
-  if (parsed.source) stmts.push(metaUpsert('accounts:source', parsed.source))
-  // 旧 logs（KV 数组是最新在前）与心跳也一起搬，面板不会因为切换而丢历史
-  const logRaw = await kv.get('oplog').catch(() => null)
-  if (logRaw) {
-    try {
-      const arr = JSON.parse(logRaw)
-      if (Array.isArray(arr)) {
-        for (const e of arr.slice(0, LOG_MAX).reverse()) {
-          if (!e || typeof e !== 'object') continue
-          stmts.push(
-            db.prepare('INSERT INTO oplog(at, level, kind, text, meta) VALUES (?, ?, ?, ?, ?)').bind(
-              String(e.at || new Date().toISOString()),
-              String(e.level || 'info'),
-              e.kind != null ? String(e.kind) : null,
-              e.text != null ? String(e.text) : null,
-              e.meta !== undefined ? JSON.stringify(e.meta) : null
-            )
-          )
-        }
-      }
-    } catch {
-      // 旧日志损坏就跳过，不阻塞账号迁移
-    }
-  }
-  const beatRaw = await kv.get('cron:beat').catch(() => null)
-  if (beatRaw) stmts.push(metaUpsert('cron:beat', beatRaw))
-  await d1BatchChunks(db, stmts, 40)
 }
 
 async function readStateD1(env) {
