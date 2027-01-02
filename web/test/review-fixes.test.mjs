@@ -404,3 +404,66 @@ test('前端脚本在 stub DOM 下执行：未登录只显示管理员口令框�
   assert.equal(elements.get('app').hidden, true, '未登录不能进入账号管理主区')
   assert.equal(elements.get('adminBox').hidden, false, '管理员口令输入框默认直接展开')
 })
+
+
+test('管理员空库时添加账号入口直接可见：管理页顶部、签到看板顶部及空列表均有可点击扫码按钮', async () => {
+  const html = readFileSync(new URL('../public/index.html', import.meta.url), 'utf8')
+  const m = html.match(/<script>([\s\S]*?)<\/script>/)
+  assert.ok(m)
+
+  function mkEl(tag = 'div') {
+    return {
+      tagName: String(tag).toUpperCase(), children: [], listeners: {}, style: {}, value: '', textContent: '', innerHTML: '', className: '', hidden: true,
+      classList: { _s: new Set(), add(...c) { c.forEach((x) => this._s.add(x)) }, remove(...c) { c.forEach((x) => this._s.delete(x)) }, toggle(c, f) { if (f === undefined ? !this._s.has(c) : f) this._s.add(c); else this._s.delete(c) }, contains(c) { return this._s.has(c) } },
+      dataset: {},
+      setAttribute() {}, removeAttribute() {},
+      addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn) },
+      removeEventListener() {},
+      appendChild(ch) { this.children.push(ch); return ch },
+      append(...chs) { chs.forEach((c) => { if (c && typeof c === 'object') this.children.push(c) }) },
+      replaceWith() {}, remove() {}, focus() {}, scrollIntoView() {},
+      querySelector: () => null, querySelectorAll: () => [],
+      closest: () => null, getContext: () => null,
+    }
+  }
+  function findButtons(node) {
+    const out = []
+    if (!node || typeof node !== 'object') return out
+    if (node.tagName === 'BUTTON') out.push(node)
+    for (const c of node.children || []) out.push(...findButtons(c))
+    return out
+  }
+
+  const elements = new Map()
+  const storage = { getItem: () => null, setItem() {}, removeItem() {} }
+  const sandbox = {
+    console, setTimeout: (fn) => 0, clearTimeout() {}, setInterval: () => 0, clearInterval() {},
+    Date, Math, JSON, Number, String, Boolean, Array, Object, Promise, RegExp, Error, Set, Map,
+    document: {
+      getElementById: (id) => { if (!elements.has(id)) elements.set(id, mkEl()); return elements.get(id) },
+      querySelector: () => null, querySelectorAll: () => [],
+      createElement: (tag) => mkEl(tag), createTextNode: (text) => ({ textContent: text, nodeType: 3 }),
+      body: mkEl('body'), documentElement: mkEl('html'),
+      addEventListener() {}, removeEventListener() {},
+    },
+    sessionStorage: storage, localStorage: storage,
+    fetch: async () => ({ status: 200, ok: true, json: async () => ({ ok: true, role: 'admin', version: 'test', capacity: { totalLimit: 300, totalUsed: 0, totalFull: false } }) }),
+    location: { href: 'https://example.test/', search: '', hash: '', replace() {}, reload() {} },
+    navigator: { userAgent: 'node-test' }, confirm: () => false, alert() {}, requestAnimationFrame: (fn) => 0, cancelAnimationFrame() {},
+    window: null,
+  }
+  sandbox.window = sandbox
+  sandbox.globalThis = sandbox
+  const ctx = vm.createContext(sandbox)
+  vm.runInContext(m[1], ctx)
+  vm.runInContext("while (typeof tabs !== 'undefined' && tabs.length < 2) { const el = document.createElement('button'); el.querySelector = () => ({ innerHTML: '' }); tabs.push(el) }", ctx)
+  vm.runInContext("role = 'admin'; state.accounts = []; applyRoleUI(); renderAdmin();", ctx)
+
+  assert.equal(elements.get('adminPane').hidden, false, '管理员必须显示 adminPane')
+  assert.equal(elements.get('dashAdminAddWrap').hidden, false, '签到看板顶部加号容器必须对管理员可见')
+  assert.ok(html.includes('id="dashAdminAddWrap"') && html.indexOf('id="dashAdminAddWrap"') < html.indexOf('id="dashKpis"'), '看板顶部加号按钮位于指标卡上方')
+  assert.ok((elements.get('dashAdminAddBtn').listeners.click || []).length >= 1, 'dashAdminAddBtn 绑定了点击事件')
+  assert.ok((elements.get('adminAddTopBtn').listeners.click || []).length >= 1, 'adminAddTopBtn 绑定了点击事件')
+  assert.ok(findButtons(elements.get('adminList')).some((b) => (b.listeners.click || []).length >= 1), '桌面空列表包含可点击添加按钮')
+  assert.ok(findButtons(elements.get('adminListM')).some((b) => (b.listeners.click || []).length >= 1), '手机空列表包含可点击添加按钮')
+})

@@ -1795,6 +1795,10 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
         </header>
 
         <div class="sheet">
+          <div id="dashAdminAddWrap" hidden style="margin:10px 0 12px;">
+            <button class="addbtn" id="dashAdminAddBtn" type="button" style="margin:0;font-weight:600;font-size:14px;"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg><span>扫码添加账号（管理员）</span></button>
+          </div>
+
           <div class="admKpis dashKpis" id="dashKpis">
             <div class="admKpi"><b id="dashKpiTotal">0</b><span>账号</span></div>
             <div class="admKpi ok"><b id="dashKpiFull">0</b><span>已领满</span></div>
@@ -1947,7 +1951,7 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
             <div class="small">点下面的按钮打开扫码窗口，用酷狗 APP 扫码确认后，这里会显示你的账号资料。</div>
             <button class="addbtn" id="openQrBtn" type="button">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg>
-              <span>打开扫码窗口</span>
+              <span>扫码添加账号</span>
             </button>
           </div>
 
@@ -1983,6 +1987,9 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
 
           <!-- ============ 管理员：同一页改成管理面板 ============ -->
           <div class="pane" id="adminPane" hidden>
+<div id="adminAddTopWrap" style="margin:0 0 12px;">
+              <button class="addbtn" id="adminAddTopBtn" type="button" style="margin:0;font-weight:600;font-size:14px;"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><path d="M8 3.2v9.6M3.2 8h9.6"/></svg><span>扫码添加账号（仅管理员）</span></button>
+            </div>
             <!-- 手机端管理首页：概览 / 搜索 / 筛选（桌面端沿用下面的列表头） -->
             <div class="admTopM admOnlyM">
               <div class="admKpis">
@@ -2787,6 +2794,7 @@ function applyRoleUI() {
     acctSheetUid = null;
   }
   $('admHeroActs').hidden = !isAdmin;
+  $('dashAdminAddWrap').hidden = !isAdmin;
   renderQuota();
   renderPending();
   renderMe();
@@ -2851,6 +2859,22 @@ async function openAddQr() {
   const cap = await refreshCapacity();
   if (cap && cap.totalFull) { showLimitDialog(); return; }
   openQr();
+}
+
+function appendEmptyAddCard(parent, msg) {
+  const box = document.createElement('div');
+  box.className = 'empty';
+  const txt = document.createElement('div');
+  txt.textContent = msg;
+  box.appendChild(txt);
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'addbtn';
+  btn.style.marginTop = '12px';
+  btn.textContent = '＋ 扫码添加账号';
+  btn.addEventListener('click', () => openAddQr());
+  box.appendChild(btn);
+  parent.appendChild(box);
 }
 
 // 已验证但还没加入签到的账号
@@ -3040,7 +3064,7 @@ function renderMe() {
   }
 
   // ---- 「继续添加账号」：已登录且验证过账号才显示；二维码在弹窗里 ----
-  $('addMoreBtn').hidden = !(logged && claimed.length > 0);
+  $('addMoreBtn').hidden = !logged;
   // ---- 退出登录：只看自己的账号的扫码用户才需要（管理员走右上角「退出管理员」）----
   // ---- 退出入口固定在页头右上角，由 applyRoleUI 统一控制 ----
   if (role === 'user') scheduleBoundaryWatch();
@@ -3537,15 +3561,14 @@ function render() {
 
   list.textContent = '';
   if (!matched.length) {
-    const box = el('div', 'empty');
-    if (all.length) {
-      box.textContent = '没有匹配的账号，换个昵称或 userid 试试';
-    } else if (isAdmin) {
-      box.textContent = '还没有账号数据。到「我的」页扫码添加一个。';
+    if (!all.length && isAdmin) {
+      appendEmptyAddCard(list, '还没有托管账号，点击下方按钮用酷狗 App 扫码添加（仅管理员可添加）。');
     } else {
-      box.textContent = '你还没有加入签到的账号。到「我的」页扫一次酷狗二维码即可。';
+      const box = el('div', 'empty');
+      if (all.length) box.textContent = '没有匹配的账号，换个昵称或 userid 试试';
+      else box.textContent = '你还没有加入签到的账号。';
+      list.appendChild(box);
     }
-    list.appendChild(box);
   } else {
     matched.forEach(({ a, m, i }) => list.appendChild(dashboardRow(a, i, m)));
   }
@@ -3668,7 +3691,8 @@ function renderAdminMobile(all, today) {
   }
   list.textContent = '';
   if (!rows.length) {
-    list.appendChild(el('div', 'admMEmpty', all.length ? '没有符合条件的账号' : '还没有账号，回到「签到看板」扫码添加'));
+    if (all.length) list.appendChild(el('div', 'admMEmpty', '没有符合条件的账号'));
+    else appendEmptyAddCard(list, '还没有托管账号，点击下方按钮扫码添加托管酷狗号。');
   } else {
     for (const r of rows) list.appendChild(adminMobileRow(r.a, r.i, r.m));
   }
@@ -3772,7 +3796,7 @@ function renderAdminConsole(all, today) {
     banner.className = 'admWorkBanner';
     ico.textContent = '·';
     $('admWorkTitle').textContent = '还没有账号';
-    $('admWorkSub').textContent = '回到「签到看板」扫码添加';
+    $('admWorkSub').textContent = '点上方「扫码添加账号」按钮扫码添加托管账号';
     go.hidden = true;
   } else if (!part && !err) {
     let maxAt = 0;
@@ -3817,7 +3841,8 @@ function renderAdminConsole(all, today) {
   }
   list.textContent = '';
   if (!rows.length) {
-    list.appendChild(el('div', 'admMEmpty', all.length ? '没有符合条件的账号' : '还没有账号，回到「签到看板」扫码添加'));
+    if (all.length) list.appendChild(el('div', 'admMEmpty', '没有符合条件的账号'));
+    else appendEmptyAddCard(list, '还没有托管账号，点击下方按钮扫码添加托管酷狗号。');
   } else {
     for (const r of rows) list.appendChild(adminConsoleCard(r.a, r.i, r.m));
   }
@@ -3890,7 +3915,7 @@ function renderAdmin() {
   $('adminTime').textContent = fetchedAt ? '刷新于 ' + fmtAgo(fetchedAt) : '—';
   $('adminFoot').textContent = all.length
     ? `共 ${all.length} 个账号 · 删除后需重新扫码才能恢复`
-    : '还没有账号，回到「签到看板」扫码添加';
+    : '还没有托管账号，点上方「扫码添加账号」按钮添加';
   renderCfgNote(readCfgInputs());
   if (role === 'admin') $('meSub').textContent = '管理员视图 · ' + (fetchedAt ? fmtAgo(fetchedAt) : '同步中');
   renderAdminMobile(all, today);
@@ -3899,7 +3924,7 @@ function renderAdmin() {
 
   list.textContent = '';
   if (!all.length) {
-    list.appendChild(el('div', 'empty', '还没有账号，回「签到看板」扫码添加'));
+    appendEmptyAddCard(list, '还没有托管账号，点击下方按钮用酷狗 App 扫码添加（添加后自动开启签到托管）。');
     return;
   }
 
@@ -5971,6 +5996,8 @@ for (const id of ['pwCurrent', 'pwNew', 'pwConfirm']) {
 $('refreshBtn').addEventListener('click', newQr);
 $('addMoreBtn').addEventListener('click', openAddQr);
 $('openQrBtn').addEventListener('click', openAddQr);
+$('adminAddTopBtn').addEventListener('click', openAddQr);
+$('dashAdminAddBtn').addEventListener('click', openAddQr);
 $('qrClose').addEventListener('click', closeQr);
 // 扫码窗口点空白处不关闭（避免扫码途中误触）；右上角 × 与 Esc 可关闭
 $('reloadBtn').addEventListener('click', manualRefresh);
