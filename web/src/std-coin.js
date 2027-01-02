@@ -222,11 +222,38 @@ export function stdCoinWindowAllowed(nowMs = Date.now(), startMin = STD_COIN_DEF
   return minNow >= sm && minNow < STD_COIN_REST_START_MIN
 }
 
-/** 把候选唤醒时间收敛到允许窗口：落入 23:10–24:00 或早于签到时间时顺延到下一个签到开始时刻 */
+/** 纯提现窗口避让：8/12/16/20 点整各避让 [T-3分钟, T+3分钟)，覆盖核心段 T-2s~T+20s、捡漏至 T+60s 及 T+2 非窗口试枪 */
+export const STD_COIN_WD_GUARD_HOURS = [8, 12, 16, 20]
+export const STD_COIN_WD_GUARD_PRE_MIN = 3
+export const STD_COIN_WD_GUARD_POST_MIN = 3
+
+export function stdCoinWithdrawGuardAt(nowMs = Date.now()) {
+  const ts = Number(nowMs) || Date.now()
+  const d = new Date(ts + 8 * 3600 * 1000)
+  const min = d.getUTCHours() * 60 + d.getUTCMinutes()
+  for (const h of STD_COIN_WD_GUARD_HOURS) {
+    const start = h * 60 - STD_COIN_WD_GUARD_PRE_MIN
+    const end = h * 60 + STD_COIN_WD_GUARD_POST_MIN
+    if (min >= start && min < end) {
+      const dayStartUtcMs = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 0, 0, 0) - 8 * 3600 * 1000
+      const resumeAtMs = dayStartUtcMs + end * 60000
+      const hm = `${String(h).padStart(2, '0')}:00`
+      return { guarded: true, resumeAtMs, label: hm }
+    }
+  }
+  return { guarded: false, resumeAtMs: 0, label: '' }
+}
+
+/** 把候选唤醒时间收敛到允许窗口：落入 23:10–24:00、早于签到时间或落入提现窗口避让区间时顺延 */
 export function fitToWindow(targetMs, sm, baseMs) {
   let t = Math.max(Number(targetMs) || 0, Number(baseMs) + 45 * 1000)
   if (sm >= STD_COIN_REST_START_MIN) return t // 签到时间本身落在静默段：保持状态由窗口闸门拦截
-  for (let i = 0; i < 3; i += 1) {
+  for (let i = 0; i < 8; i += 1) {
+    const g = stdCoinWithdrawGuardAt(t)
+    if (g.guarded) {
+      t = Math.max(t + 60 * 1000, g.resumeAtMs)
+      continue
+    }
     const minNow = bjParts(t).min
     if (minNow >= sm && minNow < STD_COIN_REST_START_MIN) return t
     const nextStart = nextDayStartAt(sm, t)
@@ -270,6 +297,12 @@ export function normalizeStdCoin(prev, today, startMin = null) {
     es.task = Math.max(0, es.task - (esSum4 - earnedToday))
   }
   es.other = Math.max(0, earnedToday - (es.sign + es.chest + es.meal + es.task))
+  // 记录升级前尚未拆分的历史累计部分，供前端单独标注（不把历史未拆分误当成普通“其它”入账）；
+  // 后续新入账会正常进入 sign/chest/meal/task，other 扣掉这部分基线后即真实“其它”。
+  const rawPreUp = raw.earnPreUpgrade
+  const earnPreUpgrade = sameDay
+    ? Math.min(es.other, Math.max(0, Math.round(Number(rawPreUp != null ? rawPreUp : (rawEs && rawEs.other != null ? rawEs.other : earnedToday)) || 0)))
+    : 0
   return {
     date: today,
     startMin: sm,
@@ -279,6 +312,7 @@ export function normalizeStdCoin(prev, today, startMin = null) {
     balance: sameDay && raw.balance != null ? Number(raw.balance) : null,
     earnedToday,
     earnStats: es,
+    earnPreUpgrade,
     signon: sameDay ? Math.max(0, Number(raw.signon) || 0) : 0,
     signonTried: sameDay ? Boolean(raw.signonTried) : false,
     signonNextAt: sameDay ? Number(raw.signonNextAt) || 0 : 0,
@@ -342,6 +376,7 @@ export function publicStdCoinState(s, enabled = false) {
     lastBalDelta: st.lastBalDelta,
     earnPauseUntil: st.earnPauseUntil,
     earnStats: st.earnStats,
+    earnPreUpgrade: st.earnPreUpgrade,
     riskStrikes: st.riskStrikes,
     riskPauseUntil: st.riskPauseUntil,
     riskCode: st.riskCode,
@@ -367,6 +402,7 @@ export function stdCoinDue(acc, nowMs = Date.now(), startMin = null) {
   const s = (acc && acc.stdCoin) || {}
   const sm = sanitizeStartMin(startMin != null ? startMin : s.startMin)
   if (!stdCoinWindowAllowed(nowMs, sm)) return false
+  if (stdCoinWithdrawGuardAt(nowMs).guarded) return false
   if (Number(s.earnPauseUntil || 0) > nowMs) return false
   if (Number(s.riskPauseUntil || 0) > nowMs) return false
   const todayCn = bjParts(nowMs).ymd

@@ -120,7 +120,7 @@ test('普通版纯刷金币：端到端核验模式——先查只读签到与�
 })
 
 test('普通版纯刷金币：冷却与跨天归一化', () => {
-  const now = Date.UTC(2027, 0, 1, 0, 0, 0) // 北京时间 2027-01-01 08:00
+  const now = Date.UTC(2027, 0, 1, 0, 10, 0) // 北京时间 2027-01-01 08:10（避开 08:00 提现窗口保护段）
   const s = normalizeStdCoin({ date: '2026-12-31', earnedToday: 500, chest: { count: 9 } }, '2027-01-01')
   assert.equal(s.earnedToday, 0)
   assert.equal(s.chest.count, 0)

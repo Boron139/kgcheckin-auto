@@ -44,6 +44,7 @@ import {
   publicStdCoinState,
   normalizeStdCoin,
   stdCoinDue,
+  stdCoinWithdrawGuardAt,
   fitToWindow,
   runStdCoinStep,
 } from './std-coin.js'
@@ -60,7 +61,7 @@ const COOKIE_NAME = 'kg_sess'
  * 例：2026-12-14-a。页面会拿它和本机记住的版本对比，不一致就带 ?v= 重新加载一次，
  * 这样即使浏览器缓存了旧页面，也会自动切到新版。
  */
-const APP_VERSION = '2027-01-02-p'
+const APP_VERSION = '2027-01-02-q'
 /** 单 IP 每天最多扫码验证次数（防刷会话，不影响正常用户） */
 const CLAIM_DAILY_LIMIT = 20
 
@@ -620,6 +621,9 @@ function publicCoinState(coin, mode) {
     max1105: Number(coin.max1105) || 35,
     vipSeconds: Number(coin.vipSeconds) || 0,
     sign: String(coin.sign || ''),
+    signError: String(coin.signError || ''),
+    signTriedCount: Math.max(0, Number(coin.signTriedCount) || 0),
+    signNextAt: Number(coin.signNextAt) || 0,
     listen: coin.listen || 0,
     dailyTried,
     dailyOk: vals.filter((v) => v === 'ok').length,
@@ -2128,6 +2132,20 @@ async function patchStdCoinWithRetry(env, userid, stdCoinState) {
 }
 
 async function runStdCoinTick(env, state, { only = '', budget = STD_COIN_BUDGET_DEFAULT, source = 'cron' } = {}) {
+  // 纯提现窗口保护（8/12/16/20 点 T-3～T+3 分钟）：手动触发同样不发普通版刷币请求，避免抢占提现网关
+  if (source === 'manual') {
+    const g = stdCoinWithdrawGuardAt(Date.now())
+    if (g.guarded) {
+      const hm = new Date(g.resumeAtMs + 8 * 3600 * 1000).toISOString().slice(11, 16)
+      return {
+        processed: 0,
+        calls: 0,
+        gained: 0,
+        guarded: true,
+        message: `提现窗口保护中（避让 ${g.label} 前后几分钟，至 ${hm} 恢复），本次未发送刷币请求`,
+      }
+    }
+  }
   const list = (state && state.accounts || []).filter((a) =>
     (!only || String(a.userid) === String(only)) && (only ? true : stdCoinEnabledFor(env, a))
   )
@@ -3324,6 +3342,8 @@ export default {
           ok: true,
           userid,
           stdCoinEnabled: true,
+          guarded: Boolean(t.guarded),
+          message: t.guarded ? t.message : undefined,
           stdCoin: publicStdCoinState(nowAcc.stdCoin, true),
           tick: t,
         })

@@ -320,6 +320,10 @@ export function emptyCoinState(date) {
     max1105: COIN_MAX_1105,
     vipSeconds: 0,
     sign: '',
+    signTriedCount: 0,
+    signNextAt: 0,
+    signError: '',
+    signRisk: false,
     listen: false,
     dailyTried: {},
     scanIdx: 0,
@@ -338,14 +342,27 @@ export function emptyCoinState(date) {
   }
 }
 
+/** 概念版每日签到自动补签参数：每天最多自动试 3 次，普通失败 30 分钟后再试，风控响应 2 小时后再试 */
+export const COIN_SIGN_MAX_TRIES = 3
+export const COIN_SIGN_RETRY_GAP_MS = 30 * 60 * 1000
+export const COIN_SIGN_RISK_RETRY_MS = 2 * 3600 * 1000
+
+/** 概念版签到仍处于失败状态且未达到自动补签次数上限 */
+export function coinSignRetryPending(c) {
+  return Boolean(c && c.sign === 'fail' && Number(c.signTriedCount || 0) < COIN_SIGN_MAX_TRIES)
+}
+
 /** 这个账号今天是否到点该跑金币（enabled 白名单由调用方判断） */
 export function coinDue(acc, today, now = Date.now()) {
   const c = acc && acc.coin
   if (!c || c.date !== today) return true
-  if (c.done) return false
   if (Number(c.retryAt || 0) > now) return false
+  const signRetryDue = coinSignRetryPending(c)
+    && Number(c.signNextAt || 0) > 0
+    && Number(c.signNextAt) <= now
+  if (c.done) return signRetryDue
   const next = Number(c.nextAt || 0)
-  return !next || next <= now
+  return !next || next <= now || signRetryDue
 }
 
 const PHASE_ORDER = ['sign', 'daily', 'free_vip', 'welfare_scan', 'welfare_claim', 'flip', '1105', 'done']
@@ -360,6 +377,10 @@ function normalizeCoinState(prev, today) {
   if (!Number.isFinite(Number(base.scanIdx))) base.scanIdx = 0
   if (!Number.isFinite(Number(base.rounds1105))) base.rounds1105 = 0
   if (!Number.isFinite(Number(base.max1105)) || Number(base.max1105) <= 0) base.max1105 = COIN_MAX_1105
+  base.signTriedCount = Math.max(0, Math.floor(Number(base.signTriedCount) || 0))
+  base.signNextAt = Math.max(0, Number(base.signNextAt) || 0)
+  base.signError = String(base.signError || '')
+  base.signRisk = Boolean(base.signRisk)
   if (!PHASE_ORDER.includes(base.phase)) base.phase = 'sign'
   return base
 }
@@ -373,7 +394,10 @@ function normalizeCoinState(prev, today) {
  */
 export async function coinStep({ acc, token, today, now = Date.now(), budget = 24, force = false, fetchImpl = fetch }) {
   const c = normalizeCoinState(acc && acc.coin, today)
-  if (c.done) return { coin: c, calls: 0 }
+  if (c.done && !coinSignRetryPending(c)) {
+    // 自动次数已用完（c.done）时，管理员/本人手动 force 仍允许额外发起一次补签
+    if (!(c.done && c.sign === 'fail' && force)) return { coin: c, calls: 0 }
+  }
   if (!force && Number(c.retryAt || 0) > now) return { coin: c, calls: 0 }
 
   const ctx = { userid: String(acc.userid), token: String(token || ''), fetchImpl }
@@ -386,54 +410,121 @@ export async function coinStep({ acc, token, today, now = Date.now(), budget = 2
   const finish = () => {
     c.updatedAt = now
     c.lastRunAt = now
-    // 本轮有成功推进且没有报错时，清掉上一轮遗留的退避时间与风控标记，
-    // 避免成功恢复后仍一直显示风控 / 被旧 retryAt 挡住。
-    if (used > 0 && !c.lastError) {
+    // 区分签到遗留错误与其他阶段的新错误：非签到错误才阻塞 retryAt 清理，
+    // 避免签到失败的原因被后续阶段清空，也不让旧签到错误卡住正常退避恢复。
+    const otherErr = c.lastError && c.lastError !== c.signError ? c.lastError : ''
+    if (used > 0 && !otherErr) {
       c.retryAt = 0
-      c.risk = false
+      c.risk = c.sign === 'fail' && Boolean(c.signRisk)
     }
+    if (!otherErr && c.sign === 'fail' && c.signError) c.lastError = c.signError
     return { coin: c, calls: used }
   }
 
+  // 返回 true 表示本次签到尝试已跑完流程；false 表示预算不足以发出签到请求，下次继续停在 sign 阶段
+  const runSignAttempt = async () => {
+    const prevSignErr = c.signError
+    const clearSignErrView = () => {
+      if (!c.lastError || c.lastError === prevSignErr) c.lastError = ''
+    }
+    if (c.before === null || c.before === undefined) {
+      if (left() <= 0) return false
+      const r = await req(callUserInfo)
+      ensureOk(r, '读取金币余额')
+      const bal = Number(r && r.data && r.data.account && r.data.account.balance_coins)
+      c.before = Number.isFinite(bal) ? bal : 0
+      c.balance = c.before
+    }
+    if (left() <= 0) return false
+    const st = await req(callSignState)
+    ensureOk(st, '读取签到状态')
+    const list = Array.isArray(st && st.data && st.data.list) ? st.data.list : []
+    const todayItem = list.find((x) => Number(x && x.today) === 1)
+    if (!todayItem) {
+      c.sign = 'none'
+      c.signError = ''
+      c.signRisk = false
+      c.signNextAt = 0
+      clearSignErrView()
+      return true
+    }
+    if (Number(todayItem.state) !== 0) {
+      c.sign = 'already'
+      c.signError = ''
+      c.signRisk = false
+      c.signNextAt = 0
+      clearSignErrView()
+      return true
+    }
+    if (left() > 0) {
+      try {
+        await req((x) => callCheckRisk(x, 100001))
+      } catch {
+        // 风控查询失败不拦签到
+      }
+    }
+    if (left() <= 0) return false
+    c.signTriedCount = Math.max(0, Number(c.signTriedCount) || 0) + 1
+    const sr = await req((x) => callSignon(x, todayItem.code))
+    if (coinOk(sr)) {
+      c.sign = 'ok'
+      c.awards += readAwardCoins(sr)
+      c.signError = ''
+      c.signRisk = false
+      c.signNextAt = 0
+      clearSignErrView()
+    } else {
+      c.sign = 'fail'
+      c.signError = `签到：${coinErrText(sr)}`
+      c.lastError = c.signError
+      c.signRisk = Boolean(isRiskResp(sr))
+      if (c.signRisk) c.risk = true
+      c.signNextAt = now + (c.signRisk ? COIN_SIGN_RISK_RETRY_MS : COIN_SIGN_RETRY_GAP_MS)
+    }
+    return true
+  }
+
   try {
+    // 已过签到阶段的失败补签（含今日 done 后的自动/手动补签）：只跑签到，不重跑已完成任务链
+    if (c.phase !== 'sign' && c.sign === 'fail' && (force || coinSignRetryPending(c))) {
+      if (!force && Number(c.signNextAt || 0) > now) {
+        // 未到补签时间：已 done 的直接 0 请求返回；未 done 的落到常规阶段推进，不插队
+        if (c.done) return { coin: c, calls: 0 }
+      } else {
+        const ran = await runSignAttempt()
+        if (!ran) {
+          if (c.done) c.nextAt = 0
+          return finish()
+        }
+        if (c.done) {
+          if (c.sign !== 'fail' && left() > 0) {
+            try {
+              const r = await req(callUserInfo)
+              if (coinOk(r)) {
+                const bal = Number(r && r.data && r.data.account && r.data.account.balance_coins)
+                if (Number.isFinite(bal)) {
+                  c.after = bal
+                  c.balance = bal
+                }
+              }
+            } catch {
+              // 余额刷新失败时保留原 after，用 awards 差额兜底
+            }
+          }
+          if (c.after !== null && c.after !== undefined && Number.isFinite(Number(c.after))) {
+            const diff = Number(c.after) - (Number(c.before) || 0)
+            c.gained = diff > 0 ? diff : (Number(c.awards) || 0)
+          }
+          c.nextAt = 0
+        }
+        return finish()
+      }
+    }
+
     /* 1. 余额 + 签到 */
     if (c.phase === 'sign') {
-      if (c.before === null || c.before === undefined) {
-        if (left() <= 0) return finish()
-        const r = await req(callUserInfo)
-        ensureOk(r, '读取金币余额')
-        const bal = Number(r && r.data && r.data.account && r.data.account.balance_coins)
-        c.before = Number.isFinite(bal) ? bal : 0
-        c.balance = c.before
-      }
-      if (left() <= 0) return finish()
-      const st = await req(callSignState)
-      ensureOk(st, '读取签到状态')
-      const list = Array.isArray(st && st.data && st.data.list) ? st.data.list : []
-      const todayItem = list.find((x) => Number(x && x.today) === 1)
-      if (!todayItem) {
-        c.sign = 'none'
-      } else if (Number(todayItem.state) !== 0) {
-        c.sign = 'already'
-      } else {
-        if (left() > 0) {
-          try {
-            await req((x) => callCheckRisk(x, 100001))
-          } catch {
-            // 风控查询失败不拦签到
-          }
-        }
-        if (left() <= 0) return finish()
-        const sr = await req((x) => callSignon(x, todayItem.code))
-        if (coinOk(sr)) {
-          c.sign = 'ok'
-          c.awards += readAwardCoins(sr)
-        } else {
-          c.sign = 'fail'
-          c.lastError = `签到：${coinErrText(sr)}`
-          if (isRiskResp(sr)) c.risk = true
-        }
-      }
+      const ran = await runSignAttempt()
+      if (!ran) return finish()
       c.phase = 'daily'
       // 签到失败时保留 lastError 让前端能看到原因；成功 / 已签才清理旧错误
       if (c.sign !== 'fail') c.lastError = ''

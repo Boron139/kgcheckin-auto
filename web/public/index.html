@@ -4193,7 +4193,10 @@ function renderStdCoin(a) {
       if (Number(es.chest) > 0) seg.push(`宝箱 ${Number(es.chest).toLocaleString('zh-CN')}`);
       if (Number(es.meal) > 0) seg.push(`餐补 ${Number(es.meal).toLocaleString('zh-CN')}`);
       if (Number(es.task) > 0) seg.push(`任务 ${Number(es.task).toLocaleString('zh-CN')}`);
-      if (Number(es.other) > 0) seg.push(`此前/其它 ${Number(es.other).toLocaleString('zh-CN')}`);
+      const preUp = Math.max(0, Number(c.earnPreUpgrade) || 0);
+      const otherRest = Math.max(0, Number(es.other) - preUp);
+      if (preUp > 0) seg.push(`升级前未拆分 ${preUp.toLocaleString('zh-CN')}`);
+      if (otherRest > 0) seg.push(`其它 ${otherRest.toLocaleString('zh-CN')}`);
       if (seg.length) line3 = '构成：' + seg.join(' · ');
     }
     prog.textContent = parts.join(' · ') + (line2 ? '\n' + line2 : '') + (line3 ? '\n' + line3 : '');
@@ -4290,6 +4293,10 @@ async function runStdCoinOnce() {
     if (res.stdCoin) a.stdCoin = res.stdCoin;
     await loadAccounts({ silent: true });
     render();
+    if (res.guarded) {
+      toast(res.message || '提现窗口保护中，本次未发送刷币请求');
+      return;
+    }
     const c = res.stdCoin || {};
     toast(`普通版已刷一步 · 今日 +${Number(c.earnedToday || 0)} 金币`);
   } catch (e) {
@@ -4354,6 +4361,18 @@ function coinCurrentTask(c) {
     }
   }
   return null;
+}
+
+function coinSignRetryHint(c) {
+  if (!c || c.sign !== 'fail') return '';
+  const n = Number(c.signTriedCount) || 0;
+  const at = Number(c.signNextAt) || 0;
+  const cap = 3;
+  if (at > Date.now() && n < cap) {
+    const leftM = Math.max(1, Math.ceil((at - Date.now()) / 60000));
+    return `约 ${leftM} 分钟后自动补签（已试 ${n}/${cap} 次）`;
+  }
+  return n < cap ? `已试 ${n}/${cap} 次，后台将补签` : '今日自动补签已达上限，可手动点「补签重试」';
 }
 
 function coinProgressText(c) {
@@ -4571,12 +4590,14 @@ function renderUserCoin() {
     const at = Math.max(Number(c.retryAt) || 0, Number(c.nextAt) || 0);
     if (!c.done && at > Date.now()) gainText += ` · 下次 ${fmtBJT(at).slice(0, 5)}`;
     else if (!c.done && at > 0) gainText += ' · 等待后台继续';
+    else if (c.done && c.sign === 'fail' && Number(c.signNextAt) > Date.now()) gainText += ` · 补签预计 ${fmtBJT(Number(c.signNextAt)).slice(0, 5)}`;
   }
   $('userCoinGain').textContent = gainText;
   const prog = $('userCoinProgress');
   if (c) {
     const brief = userCoinProgressBrief(c);
-    const errText = c.lastError || (c.risk ? '触发风控，请先在酷狗概念版完成安全验证' : '');
+    const signTip = coinSignRetryHint(c);
+    const errText = (c.lastError || (c.risk ? '触发风控，请先在酷狗概念版完成安全验证' : '')) + (signTip ? ' · ' + signTip : '');
     const full = coinProgressText(c) + (errText ? ' · 最近错误：' + errText : '');
     prog.textContent = brief + (errText ? ' · ' + errText : '');
     prog.title = full;
@@ -4589,8 +4610,9 @@ function renderUserCoin() {
   $('userCoinUpdated').textContent = c && c.updatedAt ? '更新 ' + fmtBJT(c.updatedAt) : '';
   const btn = $('userCoinRun');
   const done = Boolean(c && c.done);
-  btn.disabled = userCoinBusy || done;
-  btn.textContent = userCoinBusy ? '执行中…' : (done ? '今日已完成' : '立即执行一步');
+  const signFailed = Boolean(c && c.sign === 'fail');
+  btn.disabled = userCoinBusy || (done && !signFailed);
+  btn.textContent = userCoinBusy ? '执行中…' : (done ? (signFailed ? '补签重试' : '今日已完成') : '立即执行一步');
 }
 
 async function pollUserCoin() {
@@ -4781,6 +4803,10 @@ async function runUserStdCoin(uid) {
       toast('刚执行过，稍等几秒再试一次');
       return;
     }
+    if (res.guarded) {
+      toast(res.message || '提现窗口保护中，本次未发送刷币请求');
+      return;
+    }
     const c = res.stdCoin || {};
     toast(`普通版已刷一步 · 今日 +${Number(c.earnedToday || 0)} 金币`);
   } catch (e) {
@@ -4818,7 +4844,8 @@ function renderAccountCoin(a) {
 
   const prog = $('acctCoinProgress');
   if (c) {
-    prog.textContent = coinProgressText(c) + (c.lastError ? ' · 最近错误：' + c.lastError : '');
+    const signTip = coinSignRetryHint(c);
+    prog.textContent = coinProgressText(c) + (c.lastError ? ' · 最近错误：' + c.lastError : '') + (signTip ? ' · ' + signTip : '');
   } else {
     prog.textContent = on
       ? (mode === 'aggressive'
@@ -4844,8 +4871,9 @@ function renderAccountCoin(a) {
   btnT.disabled = coinBusy;
   const btnR = $('acctCoinRun');
   const done = Boolean(c && c.done);
-  btnR.textContent = coinBusy ? '执行中…' : (on && done ? '今日已完成' : '立即执行一步');
-  btnR.disabled = coinBusy || !on || done;
+  const signFailed = Boolean(c && c.sign === 'fail');
+  btnR.textContent = coinBusy ? '执行中…' : (on && done ? (signFailed ? '补签重试' : '今日已完成') : '立即执行一步');
+  btnR.disabled = coinBusy || !on || (done && !signFailed);
 }
 
 async function toggleAccountCoin() {
