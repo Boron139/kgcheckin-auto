@@ -115,7 +115,7 @@ test('普通版纯刷金币：端到端核验模式——先查只读签到与�
   for (const u of urls) {
     const url = new URL(u)
     assert.ok(url.pathname.startsWith('/mstc/musicsymbol/v1/'), `应只请求普通版网关: ${url.pathname}`)
-    assert.equal(/withdraw|openplat|openid|excharge|2238/i.test(url.pathname + url.search), false, `禁止请求违禁接口: ${u}`)
+    assert.equal(/withdraw|openplat|openid|excharge|redeem/i.test(url.pathname + url.search), false, `禁止请求违禁接口: ${u}`)
   }
 })
 

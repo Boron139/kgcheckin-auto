@@ -220,11 +220,11 @@ test('n版 前端：管理页含 51002 风控警示条、收益构成与日志�
 })
 
 
-test('o版 反编译新任务：1129 阶梯 extra.ticket 精确、提交体无 source/clienttime_ms、1117 先订阅、新日常入账且绝不提交 2238', async () => {
+test('o版/p版 反编译新任务：1129 阶梯 extra.ticket 精确、提交体无 source/clienttime_ms、1117 先订阅、2238 阶梯金币入账且全程零金币兑换', async () => {
   const { createHash } = await import('node:crypto')
   const md5 = (s) => createHash('md5').update(s).digest('hex')
   const { TICKET_SALT, LISTEN_EXTRA_SALT, STD_COIN_NEW_TASK_IDS } = await import('../src/std-coin.js')
-  assert.equal(STD_COIN_NEW_TASK_IDS.includes(2238), false, '2238 保持禁跑边界')
+  assert.equal(STD_COIN_NEW_TASK_IDS.includes(2238), true, '2238 实测每次净得 +1000 金币，纳入白名单')
 
   const awards = [180, 120, 180, 120, 120, 120, 120, 180, 180]
   const durs = [60, 300, 600, 1200, 2400, 3600, 4800, 6000, 7200]
@@ -234,13 +234,15 @@ test('o版 反编译新任务：1129 阶梯 extra.ticket 精确、提交体无 s
     21: { done: 0, max: 1, award_coins: 50 },
     1117: { done: 0, max: 1, award_coins: 100 },
     1172: { done: 0, max: 1, award_coins: 100 },
-    2238: { done: 0, max: 1, award_coins: 0 },
+    2238: { done: 0, max: 5, award_coins: 0 },
   }
   const submits = []
+  const allPaths = []
   let subscribeCalls = 0
   const fetchImpl = async (url, init = {}) => {
     const u = new URL(String(url))
     const path = u.pathname
+    allPaths.push(path)
     const ok = (obj) => new Response(JSON.stringify(obj), { status: 200 })
     if (path.endsWith('/user/info')) return ok({ status: 1, errcode: 0, data: { account: { balance_coins: 99999 } } })
     if (path.endsWith('/user/subscribe')) {
@@ -270,6 +272,7 @@ test('o版 反编译新任务：1129 阶梯 extra.ticket 精确、提交体无 s
       const p = plat[tid]
       p.done += 1
       let coins = Number(body.show_coins) || 50
+      if (tid === 2238) coins = 1000 // 2238 服务端固定每档发 1000，与 show_coins 无关
       if (tid === 1129) {
         assert.deepEqual(body.extra.done_count, 1)
         const idx = submits.filter((s) => s.tid === 1129).length - 1
@@ -296,11 +299,12 @@ test('o版 反编译新任务：1129 阶梯 extra.ticket 精确、提交体无 s
   const ids = submits.map((s) => s.tid)
   assert.equal(ids.filter((x) => x === 1129).length, 9, '1129 应连领 9 档')
   for (const id of [6, 21, 1117, 1172]) assert.equal(ids.filter((x) => x === id).length, 1, `新任务 ${id} 应提交一次`)
-  assert.equal(ids.includes(2238), false, '2238 绝不提交')
+  assert.equal(ids.filter((x) => x === 2238).length, 5, '2238 应领满平台每日 5 次阶梯奖励')
+  assert.equal(allPaths.some((p) => /excharge|withdraw|redeem/i.test(p)), false, '绝不请求金币兑换或提现接口')
   assert.equal(subscribeCalls, 1, '1117 提交前应恰好开启一次奖励提醒订阅')
-  const expectedCoins = awards.reduce((a, b) => a + b, 0) + 100 + 50 + 100 + 100
+  const expectedCoins = awards.reduce((a, b) => a + b, 0) + 100 + 50 + 100 + 100 + 5 * 1000
   assert.equal(r.state.earnStats.task, expectedCoins)
   assert.equal(r.state.earnedToday, expectedCoins)
   assert.equal(r.state.earnStats.sign + r.state.earnStats.chest + r.state.earnStats.meal + r.state.earnStats.task + r.state.earnStats.other, r.state.earnedToday)
-  for (const id of [1129, 6, 21, 1117, 1172]) assert.equal(plat[id].done, plat[id].max)
+  for (const id of [1129, 6, 21, 1117, 1172, 2238]) assert.equal(plat[id].done, plat[id].max)
 })
