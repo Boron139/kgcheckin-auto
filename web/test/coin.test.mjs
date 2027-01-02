@@ -439,3 +439,69 @@ test('管理端金币配置：可给指定账号选标准版/激进版并立即�
   assert.equal(saved().find((a) => a.userid === 'u1').coinMode, 'standard')
   assert.equal(saved().find((a) => a.userid === 'u1').coin, null)
 })
+
+test('概念版 o版：干净提交体（source 在 query、无 clienttime_ms）+ 新增任务白名单 + free_vip 免费领会员阶段零扣币', async () => {
+  const today = '2027-01-02'
+  const now = Date.UTC(2027, 0, 2, 4, 0, 0)
+  const awards = { 2002: 75, 2003: 75, 2006: 50, 2008: 100, 1139: 888, 2023: 300, 2007: 100, 2005: 100, 2001: 250 }
+  const tasks = Object.entries(awards).map(([k, v]) => ({
+    profile: { taskid: Number(k), name: 'T' + k, open: 1, award_coins: v, show_coins: v },
+    state: { taskid: Number(k), done_count: 0, max_done_count: 1, state: 0 },
+  }))
+  const submitted = []
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(String(url))
+    const path = u.pathname
+    calls.push({ path, qs: u.searchParams, method: init.method || 'GET', raw: init.body ? String(init.body) : '', body: init.body ? JSON.parse(String(init.body)) : null })
+    const ok = (obj) => new Response(JSON.stringify(obj), { status: 200 })
+    if (path.endsWith('/system/infos')) return ok({ status: 1, errcode: 0, data: { tasks } })
+    if (path.endsWith('/task/submit')) {
+      const b = JSON.parse(String(init.body))
+      assert.equal('source' in b, false, '概念版 submit body 不能含 source')
+      assert.equal('clienttime_ms' in b, false, '概念版 submit body 不能含 clienttime_ms')
+      assert.equal(u.searchParams.get('source'), '18')
+      assert.equal(u.searchParams.get('from'), 'client')
+      submitted.push(b.taskid)
+      const t = tasks.find((x) => Number(x.profile.taskid) === Number(b.taskid))
+      t.state.done_count += 1
+      return ok({ status: 1, errcode: 0, data: { awards: { coins: b.show_coins } } })
+    }
+    if (path.endsWith('/concepts/v1/free_mode/info')) {
+      return ok({ status: 1, errcode: 0, data: { auto_send: { vip_time: 86400, has_receive: 0 } } })
+    }
+    if (path.endsWith('/concepts/v1/free_mode/receive_vip')) {
+      assert.equal(u.searchParams.get('business'), 'auto_send')
+      return ok({ status: 1, errcode: 0, data: { status: 1 } })
+    }
+    if (path.endsWith('/concepts/v1/free_mode/secondfloor_info')) {
+      return ok({ status: 1, errcode: 0, data: { vip_morning: { token_vip_morning: 'tok-morning-1', received_today: 0 } } })
+    }
+    if (path.endsWith('/concepts/v1/free_mode/receive_vip_morning')) {
+      assert.equal(u.searchParams.get('token_vip_morning'), 'tok-morning-1')
+      assert.deepEqual(JSON.parse(String(init.body)), { date: today })
+      return ok({ status: 1, errcode: 0, data: {} })
+    }
+    if (path.endsWith('/concepts/v1/recharge/receive_365_welfare')) {
+      return ok({ status: 1, errcode: 0, data: { claim_status: 1, next_claimable: 2 } })
+    }
+    return ok({ status: 1, errcode: 0, data: {} })
+  }
+  const ctx = { userid: 'u1', token: 'tk', fetchImpl }
+  const r1 = await coinStep({ acc: { userid: 'u1', coin: { ...emptyCoinState(today), phase: 'daily', listen: true } }, token: 'tk', today, now, budget: 40, fetchImpl })
+  assert.equal(r1.coin.phase, 'free_vip')
+  for (const id of [2002, 2003, 2006, 2008, 1139, 2023, 2007, 2005, 2001]) assert.ok(submitted.includes(id), `应提交 ${id}`)
+  assert.equal(submitted.length, 9)
+  assert.equal(r1.coin.awards, 1938)
+
+  const r2 = await coinStep({ acc: { userid: 'u1', coin: r1.coin }, token: 'tk', today, now: now + 1000, budget: 20, fetchImpl })
+  assert.equal(r2.coin.phase, 'welfare_scan', 'free_vip 完成后必须进入 welfare_scan 不影响后续金币阶段')
+  assert.equal(r2.coin.lastError, '')
+  assert.equal(r2.coin.risk, false)
+  assert.equal(r2.coin.freeVipDone, true)
+  assert.ok(calls.some((c) => c.path === '/concepts/v1/free_mode/receive_vip'))
+  assert.ok(calls.some((c) => c.path === '/concepts/v1/free_mode/receive_vip_morning'))
+  assert.ok(calls.some((c) => c.path === '/concepts/v1/recharge/receive_365_welfare'))
+  // 所有请求路径绝不能出现金币兑换（excharge/withdraw/levels）
+  for (const c of calls) assert.equal(/excharge|withdraw|redeem/.test(c.path), false)
+})

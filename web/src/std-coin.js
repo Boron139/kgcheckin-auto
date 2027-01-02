@@ -25,6 +25,9 @@ export const STD_COIN_CHEST_TASKID = 1105
 const MEAL_MAX = 4
 export const STD_COIN_MEAL_TASKID = 1108
 export const TICKET_SALT = 't6us8yan^mEtWj7P'
+// 1129 阶梯听歌任务 extra.ticket 专用盐（反编译金币中心 H5 模块 46ec0256 的 fo 确认）：
+// extra = { done_count: 1, seconds, ts, ticket: md5(userid + '1129' + seconds + '1' + ts + 盐) }
+export const LISTEN_EXTRA_SALT = 'hrtLeBrQxu$Vaq^j'
 
 const WEB_SALT = 'NVPh5oo715z5DIWAeQlhMDsWXXQV4hwt'
 const ANDROID_SALT = 'OIlwieks28dk2k092lksi2UIkp'
@@ -49,6 +52,12 @@ const USER_LABEL = {
 export const STD_COIN_TASK_NAMES = {
   45: '应用推广奖励', 1107: '抽奖活动', 1139: '首页激励', 1123: '红包奖励', 2103: '宝箱额外领金币',
   1175: '会员每日大额金币', 9: '看视频领奖励', 1160: '天天看广告',
+  1129: '阶梯听歌领金币', 6: '分享歌曲', 2284: '邀请好友用酷狗听歌', 2230: '免费领会员领好物',
+  21: '看直播1分钟', 35: '免费看小说5分钟', 37: '浏览礼品专区60秒', 1192: '听仙逆有声剧10分钟',
+  1198: '通过桌面进入金币中心', 23: '听有声读物1分钟', 31: '观看MV1分钟',
+  2192: '浏览商城羊毛专区', 2193: '浏览商城返利专区', 2176: '前往首页看短剧',
+  2113: '钓鱼达人', 2127: '推币游戏', 1117: '打开奖励提醒', 1172: '打开通知栏权限',
+  1197: '添加签到领金币到桌面', 28: '绑定手机号领奖', 29: '绑定微信号领奖',
 }
 // 普通版日常赚金币任务表（上限为该任务每天最多尝试提交次数）
 // 仅平台只读接口 done>=max 才算任务已满；绝不凭 submit 的猜测错误码把任务判死跳过。
@@ -137,9 +146,39 @@ export const STD_COIN_RISK_BACKOFF_MS = [15 * 60 * 1000, 30 * 60 * 1000, 60 * 60
 
 // 仅收录“端到端实测可直接发币”或“核心结构性固定任务”为自动提交白名单：
 // 45 实测第 22 次仍真入账（上限按平台 done/max，不写死 10）；1123 实测入账 1000；2103 实测入账 100；1139 实测入账 100~1000。
-// 听歌/看直播/听书/看短剧/外部拉新/绑定类等需要真实 App 行为或专用参数的任务绝不盲目 submit 空跑。
-const VERIFIED_TASK_IDS = [45, 1123, 2103, 1139, 1175, 9, 1160]
+// 2027-01-02 反编译 22.0.2 原生 l32.a.g 与金币中心 H5（note/v-20890c80）后定位此前 50054 根因：
+//   body 携带 source 或 clienttime_ms 会被服务端判 50054；原生把 source 移入 query，干净 body 提交即可。
+// 经三账号真实余额前后差交叉验证的正向入账新任务（已排除 award_coins=0 的 2238 会员任务、delta=0 任务与外部下载任务）：
+//   - 1129 阶梯听歌 9 档：extra.ticket 参数签名正确时逐档实发 180/120/180/...（合计 1440/号/天）；
+//   - 日常任务 15 个（limit_type=1，合计约 552/号/天）：6/2284/2230/21/35/37/1192/1198/23/31/2192/2193/2176/2113/2127；
+//   - 一次性任务 5 个（limit_type=2，平台 done>=max 后自动跳过）：1117(需先开订阅开关)/1172/1197/28(仅服务端已绑手机才发)/29(仅已绑微信才发)。
+// 未下发到本号任务表（platTasks 无该 id）的任务绝不盲撞；排序按白名单顺序把高价值、单次即满的任务放在 45 之前。
+const VERIFIED_TASK_IDS = [
+  1123, 1129, 2103, 1139, 1175, 1160,
+  6, 21, 35, 37, 1192, 1198, 2284, 2230, 23, 31, 2192, 2193, 2176,
+  1117, 1172, 1197, 28, 29, 2113, 2127,
+  9, 45,
+]
+// 2027-01-02 新接入任务集合：提交时 show_coins 使用 profile.award_coins（与实测一致），旧任务保持原有提交口径
+export const STD_COIN_NEW_TASK_IDS = [
+  1129, 6, 21, 35, 37, 1192, 1198, 2284, 2230, 23, 31, 2192, 2193, 2176,
+  1117, 1172, 1197, 28, 29, 2113, 2127,
+]
+const STD_COIN_NEW_TASK_SET = new Set(STD_COIN_NEW_TASK_IDS)
 const VERIFIED_TASKS = VERIFIED_TASK_IDS.map((id) => ({ id, lottery: false }))
+
+// 计算 1129 当前档位的 seconds / show_coins / extra（与服务端 state.done_count 档位指针一致）
+function buildListen1129(userid, pst, doneCount, nowMs) {
+  const durs = String((pst && pst.perDurationStr) || '60;300;600;1200;2400;3600;4800;6000;7200').split(';').map(Number)
+  const awds = String((pst && pst.perAwardStr) || '180;120;180;120;120;120;120;180;180').split(';').map(Number)
+  const idx = Math.min(Math.max(0, Number(doneCount) || 0), durs.length - 1)
+  const seconds = Number(durs[idx]) || 60
+  const ts = Math.floor(Number(nowMs) / 1000)
+  return {
+    showCoins: Number(awds[idx]) || 180,
+    extra: { done_count: 1, seconds, ts, ticket: md5(`${userid}1129${seconds}1${ts}${LISTEN_EXTRA_SALT}`) },
+  }
+}
 
 export const STD_COIN_DEFAULT_START_MIN = 0 // 与仓库原生 DEFAULT_START = '00:00' 一致
 export const STD_COIN_REST_START_MIN = 23 * 60 + 10 // 北京时间 23:10 起静默；23:00–23:09 允许检测与执行
@@ -610,7 +649,16 @@ export async function runStdCoinStep({
           const tid = Number((it.profile && it.profile.taskid) || (it.state && it.state.taskid)) || 0
           if (!tid) continue
           const stt = it.state || {}
-          map[tid] = { done: Number(stt.done_count || 0) || 0, max: Number(stt.max_done_count || 0) || 0, stState: stt.state, isShow: stt.is_show !== false }
+          const prof = it.profile || {}
+          map[tid] = {
+            done: Number(stt.done_count || 0) || 0,
+            max: Number(stt.max_done_count || 0) || 0,
+            stState: stt.state,
+            isShow: stt.is_show !== false,
+            awardCoins: Number(prof.award_coins || 0) || 0,
+            perAwardStr: String(prof.per_award_str || ''),
+            perDurationStr: String(prof.per_duration_str || ''),
+          }
         }
         return map
       }
@@ -939,15 +987,33 @@ export async function runStdCoinStep({
       if (!bypassSoftRetry && Number(state.taskRetryAt[taskid] || 0) > ctx.now()) continue
 
       let attempts = 0
-      const maxAttemptsPerTask = taskid === 45 ? 25 : 8
+      let notifySubscribed = false
+      const maxAttemptsPerTask = taskid === 45 ? 25 : (taskid === 1129 ? 9 : 8)
       while (pst.done < effectiveMax && attempts < maxAttemptsPerTask) {
         if (!stillAllowed()) { stoppedByWindow = true; break }
         if (Number(state.earnPauseUntil || 0) > ctx.now()) { budgetHit = true; break }
         if (left() < 1) { budgetHit = true; break } // 还有可做次数但预算耗尽 -> 保持未完成，下批优先续跑
 
+        // 1117 打开奖励提醒：原生领取前先开启 type=0 奖励提醒订阅开关，服务端才发放一次性 +100
+        if (taskid === 1117 && !notifySubscribed) {
+          notifySubscribed = true
+          const subRes = await stdCoinRequest(ctx, '/user/subscribe', {
+            method: 'POST', params: { source: '5' }, body: { type: 0, status: 1 },
+          })
+          if (noteRiskControl(errCode(subRes), errText(subRes))) {
+            state.taskRetryAt[taskid] = state.riskPauseUntil
+            riskStopWrites = true
+            break
+          }
+          if (left() < 1) { budgetHit = true; break }
+        }
+
         attempts += 1
         state.taskLastTryAt[taskid] = ctx.now()
-        const r = await coinSubmit(ctx, taskid)
+        const submitOpts = taskid === 1129
+          ? buildListen1129(ctx.userid, pst, pst.done, ctx.now())
+          : (STD_COIN_NEW_TASK_SET.has(taskid) ? { showCoins: Number(pst.awardCoins) || 0 } : {})
+        const r = await coinSubmit(ctx, taskid, submitOpts)
         const name = STD_COIN_TASK_NAMES[taskid] || `任务 ${taskid}`
         if (r.ok && r.coins > 0) {
           state.taskCounts[taskid] = Number(state.taskCounts[taskid] || 0) + 1

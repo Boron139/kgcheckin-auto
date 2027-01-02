@@ -2,7 +2,9 @@
 //
 // 标准版范围（不刷视频/广告任务，不启用翻倍链）：
 //   1. 每日签到（task/sign_state → check_risk → signon）
-//   2. 日常小任务 2002 / 2003 / 2006 / 2008 / 1139（基础奖励各提交一次，不领 double_code）
+//   2. 日常任务 2002/2003/2006/2008/1139 + 实测新增 2023/2007/2005/2001（干净 body 提交，不领 double_code）
+//   2.5 纯免费领会员阶段 free_vip（仅 auto_send 甜点会员 / 早间 vip_morning / 365 福利，均实测 0 扣币、不碰广告与金币兑换）
+//   2.5 纯免费领会员阶段 free_vip（仅 auto_send 甜点会员 / 早间 vip_morning / 365 福利，均实测 0 扣币、不碰广告与金币兑换）
 //   3. 福利中心（扫描 11 个只读接口 → 领 task_report / 新人 VIP / 盲盒 / 抽奖 / 排行奖励）
 //   4. 翻牌测运势（holiday_card，最多 3 轮，奖励是 VIP 秒数）
 //   5. 任务 1105 定时领取（冷却到点再领，每天最多 35 次）
@@ -31,8 +33,8 @@ export const LOGIN_DFID = '-'
 export const LOGIN_MID = md5(LOGIN_DFID) + md5(LOGIN_DFID).slice(0, 7)
 export const LOGIN_UUID = md5(LOGIN_DFID + LOGIN_MID)
 
-/** 标准版只碰这些日常小任务（视频/广告类 9、45、2022 不在此列） */
-export const COIN_DAILY_ALLOW = [2002, 2003, 2006, 2008, 1139]
+/** 标准版只碰这些任务（视频/广告类 9、45、2022 不在此列；2001/2005/2007/2023 经干净提交体实测正向入账） */
+export const COIN_DAILY_ALLOW = [2002, 2003, 2006, 2008, 1139, 2023, 2007, 2005, 2001]
 export const COIN_TASK_1105 = 1105
 export const COIN_MAX_1105 = 35
 /** 1105 冷却超过这个秒数就按当天结束处理（脚本同款上限 20 分钟） */
@@ -267,12 +269,12 @@ const callTaskSubmit = (c, taskid, showCoins) => coinCall({
   prefix: '/yutc',
   path: '/youth/v1/task/submit',
   method: 'POST',
+  params: { source: '18', from: 'client' },
   data: {
     appver: 1000,
     taskid: Number(taskid),
     show_coins: Number(showCoins) || 0,
-    source: 18,
-    clienttime_ms: Date.now(),
+    // 反编译概念版 5.3.5 原生 gm.a.c：source 放 query，body 不带 source / clienttime_ms，实测干净 body 直接入账
     user_label: {},
     ticket: coinTicket(c.userid, taskid),
   },
@@ -286,6 +288,8 @@ const callListenReport = (c, mixsongid) => coinCall({
 })
 const callYouthApi = (c, path, { method = 'GET', params = null, data } = {}) =>
   coinCall({ ...c, prefix: '/youth', path, method, params, data })
+const callConceptsApi = (c, path, { method = 'GET', params = null, data } = {}) =>
+  coinCall({ ...c, prefix: '/concepts', path, method, params, data })
 const callHolidayInfo = (c) => coinCall({
   ...c,
   prefix: '/concepts',
@@ -322,6 +326,8 @@ export function emptyCoinState(date) {
     welfareIds: { box_id: [], bsid: [] },
     welfareQueue: [],
     flip: null,
+    freeVipDone: false,
+    freeVipNotes: [],
     nextAt: 0,
     retryAt: 0,
     lastRunAt: 0,
@@ -342,7 +348,7 @@ export function coinDue(acc, today, now = Date.now()) {
   return !next || next <= now
 }
 
-const PHASE_ORDER = ['sign', 'daily', 'welfare_scan', 'welfare_claim', 'flip', '1105', 'done']
+const PHASE_ORDER = ['sign', 'daily', 'free_vip', 'welfare_scan', 'welfare_claim', 'flip', '1105', 'done']
 
 function normalizeCoinState(prev, today) {
   const base = prev && prev.date === today ? { ...prev } : emptyCoinState(today)
@@ -434,6 +440,56 @@ export async function coinStep({ acc, token, today, now = Date.now(), budget = 2
       return finish()
     }
 
+    /* 1.5 纯免费领会员补充（独立 free_vip 阶段，位于 daily 之后、welfare_scan 之前，不触碰 signin.js / 广告凭证 / 金币兑换）：
+     *  - auto_send 甜点免费会员：free_mode/info 中 auto_send.vip_time>0 才调 receive_vip?business=auto_send；
+     *  - vip_morning 早间免费会员：secondfloor_info 下发 vip_morning 且未领（received_today!=1）时凭 token_vip_morning 领取；
+     *  - receive_365_welfare：原生 Receive365WelfareProtocol 福利领取接口，每日最多查领 1 次。
+     *  全部实测金币扣减为 0，任何失败只记 freeVipNotes，不写 lastError / retryAt / risk，绝不打断后续金币流程。 */
+    if (c.phase === 'free_vip') {
+      const fnotes = []
+      try {
+        if (left() >= 1) {
+          try {
+            const fm = await req((x) => callConceptsApi(x, '/v1/free_mode/info', { params: { fields: 'auto_send' } }))
+            const as = fm && fm.data && fm.data.auto_send
+            if (as && Number(as.vip_time) > 0 && left() >= 1) {
+              const rv = await req((x) => callConceptsApi(x, '/v1/free_mode/receive_vip', { method: 'POST', params: { business: 'auto_send' } }))
+              if (coinOk(rv) || Number(rv && rv.data && rv.data.status) === 1) {
+                c.vipSeconds = (Number(c.vipSeconds) || 0) + Number(as.vip_time)
+                fnotes.push(`甜点免费会员 +${as.vip_time}s`)
+              } else {
+                fnotes.push('甜点会员暂不可领')
+              }
+            }
+          } catch { fnotes.push('甜点会员查询跳过') }
+        }
+        if (left() >= 1) {
+          try {
+            const sf = await req((x) => callConceptsApi(x, '/v1/free_mode/secondfloor_info'))
+            const vm = sf && sf.data && sf.data.vip_morning
+            const vmt = vm && (vm.token_vip_morning || vm.tokenVipMorning)
+            const received = vm && Number(vm.received_today) === 1
+            if (vm && vmt && !received && left() >= 1) {
+              const mr = await req((x) => callConceptsApi(x, '/v1/free_mode/receive_vip_morning', {
+                method: 'POST', params: { token_vip_morning: String(vmt) }, data: { date: today },
+              }))
+              if (coinOk(mr)) fnotes.push('早间免费会员领取成功')
+            }
+          } catch { fnotes.push('早间会员查询跳过') }
+        }
+        if (left() >= 1) {
+          try {
+            const w365 = await req((x) => callConceptsApi(x, '/v1/recharge/receive_365_welfare', { method: 'POST' }))
+            if (coinOk(w365) && Number(w365.data && w365.data.claim_status) === 1) fnotes.push('365 福利领取成功')
+          } catch { /* 365 福利失败忽略 */ }
+        }
+      } catch { /* 免费会员补充块整体容错 */ }
+      c.freeVipNotes = fnotes
+      c.freeVipDone = true
+      c.phase = 'welfare_scan'
+      return finish()
+    }
+
     /* 2. 日常小任务（只认白名单任务，基础奖励一次，不追 double_code） */
     if (c.phase === 'daily') {
       if (left() <= 0) return finish()
@@ -503,7 +559,7 @@ export async function coinStep({ acc, token, today, now = Date.now(), budget = 2
         return finish()
       }
       c.lastError = ''
-      c.phase = 'welfare_scan'
+      c.phase = 'free_vip'
       return finish()
     }
 

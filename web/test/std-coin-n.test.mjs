@@ -218,3 +218,89 @@ test('n版 前端：管理页含 51002 风控警示条、收益构成与日志�
   for (const m of seg.matchAll(/<(\/?)div\b[^>]*>/g)) depth += m[1] ? -1 : 1
   assert.equal(depth, 0)
 })
+
+
+test('o版 反编译新任务：1129 阶梯 extra.ticket 精确、提交体无 source/clienttime_ms、1117 先订阅、新日常入账且绝不提交 2238', async () => {
+  const { createHash } = await import('node:crypto')
+  const md5 = (s) => createHash('md5').update(s).digest('hex')
+  const { TICKET_SALT, LISTEN_EXTRA_SALT, STD_COIN_NEW_TASK_IDS } = await import('../src/std-coin.js')
+  assert.equal(STD_COIN_NEW_TASK_IDS.includes(2238), false, '2238 保持禁跑边界')
+
+  const awards = [180, 120, 180, 120, 120, 120, 120, 180, 180]
+  const durs = [60, 300, 600, 1200, 2400, 3600, 4800, 6000, 7200]
+  const plat = {
+    1129: { done: 0, max: 9 },
+    6: { done: 0, max: 1, award_coins: 100 },
+    21: { done: 0, max: 1, award_coins: 50 },
+    1117: { done: 0, max: 1, award_coins: 100 },
+    1172: { done: 0, max: 1, award_coins: 100 },
+    2238: { done: 0, max: 1, award_coins: 0 },
+  }
+  const submits = []
+  let subscribeCalls = 0
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(String(url))
+    const path = u.pathname
+    const ok = (obj) => new Response(JSON.stringify(obj), { status: 200 })
+    if (path.endsWith('/user/info')) return ok({ status: 1, errcode: 0, data: { account: { balance_coins: 99999 } } })
+    if (path.endsWith('/user/subscribe')) {
+      subscribeCalls += 1
+      assert.deepEqual(JSON.parse(String(init.body)), { type: 0, status: 1 })
+      return ok({ status: 1, errcode: 0 })
+    }
+    if (path.endsWith('/system/infos')) {
+      return ok({
+        status: 1, errcode: 0,
+        data: {
+          tasks: Object.entries(plat).map(([k, v]) => ({
+            profile: { taskid: Number(k), name: 'T' + k, award_coins: v.award_coins || 0, per_award_str: v.per_award_str || '', per_duration_str: v.per_duration_str || '' },
+            state: { taskid: Number(k), done_count: v.done, max_done_count: v.max, state: v.done >= v.max ? 1 : 0 },
+          })),
+        },
+      })
+    }
+    if (path.endsWith('/task/submit')) {
+      const body = JSON.parse(String(init.body))
+      const tid = Number(body.taskid)
+      assert.equal('source' in body, false, 'body 绝不能携带 source（触发 50054）')
+      assert.equal('clienttime_ms' in body, false, 'body 绝不能携带 clienttime_ms（触发 50054）')
+      const qct = Number(u.searchParams.get('clienttime'))
+      assert.equal(body.ticket, md5(`u1${tid}${qct}${TICKET_SALT}`), '外层 ticket 必须与 query 秒级 clienttime 同源')
+      submits.push({ tid, body })
+      const p = plat[tid]
+      p.done += 1
+      let coins = Number(body.show_coins) || 50
+      if (tid === 1129) {
+        assert.deepEqual(body.extra.done_count, 1)
+        const idx = submits.filter((s) => s.tid === 1129).length - 1
+        assert.equal(body.extra.seconds, durs[idx], '1129 每档 seconds 必须取当前档位 per_duration_str')
+        assert.equal(body.extra.ticket, md5(`u11129${body.extra.seconds}1${body.extra.ts}${LISTEN_EXTRA_SALT}`))
+        coins = awards[idx]
+      }
+      return ok({ status: 1, errcode: 0, data: { awards: { coins }, state: { done_count: p.done, max_done_count: p.max } } })
+    }
+    return ok({ status: 1, errcode: 0, data: {} })
+  }
+  // 预置 1129 阶梯字段到 profile
+  plat[1129].per_award_str = awards.join(';')
+  plat[1129].per_duration_str = durs.join(';')
+  const prev = {
+    date: TODAY, signonTried: true,
+    chest: { count: 50, max: 50, exhausted: true },
+    meals: { ids: [1, 2, 3, 4], exhausted: true },
+  }
+  const r = await runStdCoinStep({
+    prev, token: 't', userid: 'u1', today: TODAY, now: NOW, maxCalls: 45,
+    fetchImpl, sleepImpl: async () => {}, startMin: 5,
+  })
+  const ids = submits.map((s) => s.tid)
+  assert.equal(ids.filter((x) => x === 1129).length, 9, '1129 应连领 9 档')
+  for (const id of [6, 21, 1117, 1172]) assert.equal(ids.filter((x) => x === id).length, 1, `新任务 ${id} 应提交一次`)
+  assert.equal(ids.includes(2238), false, '2238 绝不提交')
+  assert.equal(subscribeCalls, 1, '1117 提交前应恰好开启一次奖励提醒订阅')
+  const expectedCoins = awards.reduce((a, b) => a + b, 0) + 100 + 50 + 100 + 100
+  assert.equal(r.state.earnStats.task, expectedCoins)
+  assert.equal(r.state.earnedToday, expectedCoins)
+  assert.equal(r.state.earnStats.sign + r.state.earnStats.chest + r.state.earnStats.meal + r.state.earnStats.task + r.state.earnStats.other, r.state.earnedToday)
+  for (const id of [1129, 6, 21, 1117, 1172]) assert.equal(plat[id].done, plat[id].max)
+})
