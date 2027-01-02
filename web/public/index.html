@@ -2435,7 +2435,9 @@ h1{font-size:19px;font-weight:600;color:#fff;letter-spacing:.2px;line-height:1.3
         </div>
         <div class="admCoinMain"><b id="stdCoinBalance">—</b><small id="stdCoinGain"></small></div>
         <div class="admCoinMeta" id="stdCoinProgress" style="white-space:pre-line;line-height:1.55">酷狗普通版 App 金币：每日签到 + 宝箱 1105 + 吃饭补贴 + 日常赚币任务（只赚金币、攒金币）</div>
-        <div id="stdCoinLog" style="margin-top:6px;font-size:11.5px;color:var(--muted,var(--faint));line-height:1.65;max-height:92px;overflow-y:auto;white-space:pre-line"></div>
+        <div id="stdCoinRiskAlert" hidden style="margin-top:6px;padding:8px 10px;border-radius:10px;border:1px solid #f3c16f;background:#fff6e0;color:#a34b00;font-size:12px;font-weight:600;line-height:1.5"></div>
+        <div id="stdCoinLog" style="margin-top:6px;font-size:11.5px;color:var(--muted,var(--faint));line-height:1.65;max-height:150px;overflow-y:auto;white-space:pre-line"></div>
+        <button type="button" class="admCoinBtn" id="stdCoinLogMore" hidden style="margin-top:4px;flex:none;width:100%;padding:5px 8px;min-height:0;font-size:11px;font-weight:600"></button>
         <div class="admCoinBtns" style="margin-top:8px">
           <button class="admCoinBtn" id="stdCoinToggle" type="button">开启普通版刷金币</button>
           <button class="admCoinBtn" id="stdCoinRun" type="button">立即执行一次</button>
@@ -4139,6 +4141,8 @@ function renderAccountSheet() {
 /* ================= 普通版刷金币（酷狗普通版 App 金币，纯刷金币，只攒金币） ================= */
 
 let stdCoinBusy = false;
+let stdCoinLogExpanded = false;
+let stdCoinLogUid = '';
 
 function renderStdCoin(a) {
   if (!$('stdCoinBadge')) return;
@@ -4156,7 +4160,11 @@ function renderStdCoin(a) {
   const chestMaxN = (c && Number(c.chestMax)) || 50;
   const mealN = c ? (c.mealCount != null ? Number(c.mealCount) : (c.meals && Array.isArray(c.meals.ids) ? c.meals.ids.length : 0)) : 0;
   const mealMaxN = (c && c.mealMax) || 4;
-  const rounds = c ? (Array.isArray(c.rounds) && c.rounds.length ? c.rounds : (Array.isArray(c.roundLog) ? c.roundLog.slice(-8).reverse() : [])) : [];
+  if (a && String(a.userid || '') !== stdCoinLogUid) {
+    stdCoinLogUid = String(a.userid || '');
+    stdCoinLogExpanded = false;
+  }
+  const rounds = c ? (Array.isArray(c.rounds) ? c.rounds : (Array.isArray(c.roundLog) ? [...c.roundLog].slice(-30).reverse() : [])) : [];
   const nextHm = c && c.nextCheckAt ? fmtBJT(c.nextCheckAt).slice(0, 5) : '';
   const isNextTomorrow = (() => {
     if (!c || !c.nextCheckAt) return false;
@@ -4176,7 +4184,19 @@ function renderStdCoin(a) {
     if (c.loginExpired) line2 = '登录已过期，请重新扫码登录';
     else if (c.phase === 'done') line2 = nextHm ? `已全部领满，${isNextTomorrow ? '明日 ' : ''}${nextHm} 继续` : '今日已全部领满';
     else if (c.lastMsg) line2 = String(c.lastMsg).replace(/今日已全部领满，明日 \d{2}:\d{2} 继续$/, (m) => (nextHm ? `下次 ${nextHm} 自动继续` : m));
-    prog.textContent = parts.join(' · ') + (line2 ? '\n' + line2 : '');
+    // 第三行：持久化收益构成汇总，与「今日已入账」严格对账（earnedToday = 签到 + 宝箱 + 餐补 + 任务 + 此前/其它）
+    let line3 = '';
+    const es = c.earnStats;
+    if (es && typeof es === 'object') {
+      const seg = [];
+      if (Number(es.sign) > 0) seg.push(`签到 ${Number(es.sign).toLocaleString('zh-CN')}`);
+      if (Number(es.chest) > 0) seg.push(`宝箱 ${Number(es.chest).toLocaleString('zh-CN')}`);
+      if (Number(es.meal) > 0) seg.push(`餐补 ${Number(es.meal).toLocaleString('zh-CN')}`);
+      if (Number(es.task) > 0) seg.push(`任务 ${Number(es.task).toLocaleString('zh-CN')}`);
+      if (Number(es.other) > 0) seg.push(`此前/其它 ${Number(es.other).toLocaleString('zh-CN')}`);
+      if (seg.length) line3 = '构成：' + seg.join(' · ');
+    }
+    prog.textContent = parts.join(' · ') + (line2 ? '\n' + line2 : '') + (line3 ? '\n' + line3 : '');
   } else {
     prog.textContent = on
       ? `开始时间跟随「每日签到时间」（当前 ${(c && c.startMin != null ? String(Math.floor(c.startMin/60)).padStart(2,'0')+':'+String(c.startMin%60).padStart(2,'0') : '00:00')} 起）· 到点自动执行 · 今日做满后睡到明日签到时间 · 23:10后静默`
@@ -4187,15 +4207,39 @@ function renderStdCoin(a) {
     ? (nextHm ? `下次 ${isNextTomorrow ? '明日 ' : ''}${nextHm}` : (c && c.lastRunAt ? '更新 ' + fmtBJT(c.lastRunAt).slice(0, 5) : ''))
     : '自动任务未开启';
 
+  // 51002 / 安全验证风控警示条：管理页显眼提示当前保护截止时间或到点可手动验证
+  const riskEl = $('stdCoinRiskAlert');
+  if (riskEl) {
+    const rCode = Number((c && c.riskCode) || 0);
+    const rUntil = Number((c && c.riskPauseUntil) || 0);
+    const rStrikes = Number((c && c.riskStrikes) || 0) || 1;
+    const cooling = rUntil > Date.now();
+    if (c && (rCode === 51002 || cooling || rStrikes > 0 && rUntil > 0)) {
+      riskEl.hidden = false;
+      const head = rCode === 51002 ? '触发平台安全验证（51002）' : '触发平台风控保护';
+      riskEl.textContent = cooling
+        ? `⚠️ ${head}：已进入第 ${rStrikes} 级保护，${fmtBJT(rUntil).slice(0, 5)} 自动再试。建议先到酷狗 App 完成滑块/安全验证。`
+        : `⚠️ ${head}：保护期已结束但尚未确认恢复，可点下方「立即执行一次」验证是否解除。`;
+    } else {
+      riskEl.hidden = true;
+      riskEl.textContent = '';
+    }
+  }
+
   const logBox = $('stdCoinLog');
   if (logBox) {
-    const rows = rounds.slice(0, 5);
+    const rows = stdCoinLogExpanded ? rounds : rounds.slice(0, 12);
     logBox.textContent = rows.map((r) => {
       // 兼容历史 label 自带的（+xx）后缀，避免 +20 名称（+20）金额显示两遍
       const cleanLabel = String(r.label || '').replace(/[（(]\s*\+\d+\s*[）)]/g, '').trim();
       const tm = r.at ? fmtBJT(r.at).slice(0, 5) + ' ' : '';
       return `${tm}${r.delta > 0 ? '+' + r.delta : '·'} ${cleanLabel}`;
     }).join('\n');
+  }
+  const logMore = $('stdCoinLogMore');
+  if (logMore) {
+    logMore.hidden = rounds.length <= 12;
+    logMore.textContent = stdCoinLogExpanded ? '收起记录' : `展开更多（共 ${rounds.length} 条）`;
   }
 
   const btnT = $('stdCoinToggle');
@@ -6078,6 +6122,11 @@ $('acctCoinToggle').addEventListener('click', toggleAccountCoin);
 $('acctCoinRun').addEventListener('click', runAccountCoin);
 $('stdCoinToggle').addEventListener('click', toggleStdCoin);
 $('stdCoinRun').addEventListener('click', runStdCoinOnce);
+if ($('stdCoinLogMore')) $('stdCoinLogMore').addEventListener('click', () => {
+  stdCoinLogExpanded = !stdCoinLogExpanded;
+  const a = acctSheetAccount();
+  if (a) renderStdCoin(a);
+});
 $('userCoinRun').addEventListener('click', () => {
   const target = userCoinAccount();
   if (target) runUserCoin(String(target.userid));

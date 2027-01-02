@@ -61,6 +61,15 @@ function isGlobalRateLimit(errcode, errorText) {
   return /操作太频繁|操作过快|请求频繁|频率太快/.test(t)
 }
 
+// 验证码/滑块/安全验证类风控信号：区别于 30000 操作频繁（全局10分钟冷却），也绝不把 50053 签名校验过期/50048 参数错误误判为风控。
+// 此类信号走本账号分级退避（15→30→60 分钟），只退避自身、不冻结其它账号。
+export function isRiskControlSignal(errcode, errorText) {
+  if (Number(errcode) === 51002) return true
+  const t = String(errorText || '')
+  if (!t) return false
+  return /安全验证|滑块|图形验证|验证码|captcha|风控|环境异常|账号异常/i.test(t)
+}
+
 function isStdTempBusy(errcode, errorText) {
   if (isGlobalRateLimit(errcode, errorText)) return true
   const n = Number(errcode)
@@ -120,6 +129,11 @@ async function coinSubmit(ctx, taskid, opts = {}) {
 
 // 已完成/暂不可领任务的复检周期：不锁死到第二天，到期先查只读任务列表确认平台有新额度再提交
 export const STD_COIN_RECHECK_MS = 15 * 60 * 1000;
+// 持久化明细日志保留条数（防高频宝箱挤掉大额任务记录）与接口单次下发条数
+export const STD_COIN_ROUND_LOG_MAX = 100
+export const STD_COIN_PUBLIC_ROUNDS = 30
+// 风控验证分级冷静期：第 1 次 15 分钟、第 2 次 30 分钟、第 3 次起封顶 60 分钟；真实发币成功立即清零
+export const STD_COIN_RISK_BACKOFF_MS = [15 * 60 * 1000, 30 * 60 * 1000, 60 * 60 * 1000]
 
 // 仅收录“端到端实测可直接发币”或“核心结构性固定任务”为自动提交白名单：
 // 45 实测第 22 次仍真入账（上限按平台 done/max，不写死 10）；1123 实测入账 1000；2103 实测入账 100；1139 实测入账 100~1000。
@@ -199,6 +213,22 @@ export function normalizeStdCoin(prev, today, startMin = null) {
   const rawTry = sameDay && raw.taskLastTryAt && typeof raw.taskLastTryAt === 'object' ? raw.taskLastTryAt : {}
   const taskLastTryAt = {}
   for (const k of Object.keys(rawTry)) taskLastTryAt[k] = Number(rawTry[k]) || 0
+  const earnedToday = sameDay ? Math.max(0, Math.round(Number(raw.earnedToday) || 0)) : 0
+  const rawEs = sameDay && raw.earnStats && typeof raw.earnStats === 'object' ? raw.earnStats : {}
+  const es = {
+    sign: Math.max(0, Math.round(Number(rawEs.sign) || 0)),
+    chest: Math.max(0, Math.round(Number(rawEs.chest) || 0)),
+    meal: Math.max(0, Math.round(Number(rawEs.meal) || 0)),
+    task: Math.max(0, Math.round(Number(rawEs.task) || 0)),
+    other: 0,
+  }
+  // other 作为兜底对账项（含历史升级前未拆分的入账），保证五项之和恒等于 earnedToday
+  const esSum4 = es.sign + es.chest + es.meal + es.task
+  if (esSum4 > earnedToday && esSum4 > 0) {
+    // 防御异常脏数据：超出 earnedToday 的部分优先从 task 冲减，保证分项总账不虚高
+    es.task = Math.max(0, es.task - (esSum4 - earnedToday))
+  }
+  es.other = Math.max(0, earnedToday - (es.sign + es.chest + es.meal + es.task))
   return {
     date: today,
     startMin: sm,
@@ -206,7 +236,8 @@ export function normalizeStdCoin(prev, today, startMin = null) {
     phase: sameDay && raw.phase === 'done' ? 'done' : 'running',
     nextCheckAt: sameDay ? Number(raw.nextCheckAt) || 0 : 0,
     balance: sameDay && raw.balance != null ? Number(raw.balance) : null,
-    earnedToday: sameDay ? Math.max(0, Number(raw.earnedToday) || 0) : 0,
+    earnedToday,
+    earnStats: es,
     signon: sameDay ? Math.max(0, Number(raw.signon) || 0) : 0,
     signonTried: sameDay ? Boolean(raw.signonTried) : false,
     signonNextAt: sameDay ? Number(raw.signonNextAt) || 0 : 0,
@@ -216,6 +247,9 @@ export function normalizeStdCoin(prev, today, startMin = null) {
     taskLastTryAt, // taskid -> 上次实际 submit 时间，用于跨批次 LRU 公平轮换防预算挤占
     lastBalDelta: sameDay && raw.lastBalDelta != null ? Number(raw.lastBalDelta) : 0,
     earnPauseUntil: sameDay ? Number(raw.earnPauseUntil) || 0 : 0,
+    riskStrikes: sameDay ? Math.max(0, Number(raw.riskStrikes) || 0) : 0,
+    riskPauseUntil: sameDay ? Number(raw.riskPauseUntil) || 0 : 0,
+    riskCode: sameDay ? (Number(raw.riskCode) || 0) : 0,
     chest: {
       count: sameDay ? Number(c.count) || 0 : 0,
       max: sameDay ? Number(c.max) || 50 : 50,
@@ -229,7 +263,7 @@ export function normalizeStdCoin(prev, today, startMin = null) {
       exhausted: sameDay ? Boolean(m.exhausted) : false,
       lastOpenMealPending: sameDay ? Boolean(m.lastOpenMealPending) : false,
     },
-    roundLog: sameDay && Array.isArray(raw.roundLog) ? raw.roundLog.slice(-30) : [],
+    roundLog: sameDay && Array.isArray(raw.roundLog) ? raw.roundLog.slice(-STD_COIN_ROUND_LOG_MAX) : [],
     lastRunAt: Number(raw.lastRunAt) || 0,
     lastDoneAt: sameDay ? Number(raw.lastDoneAt) || 0 : 0,
     lastMsg: String(raw.lastMsg || ''),
@@ -266,10 +300,14 @@ export function publicStdCoinState(s, enabled = false) {
     doneTaskKinds: doneTasks,
     lastBalDelta: st.lastBalDelta,
     earnPauseUntil: st.earnPauseUntil,
+    earnStats: st.earnStats,
+    riskStrikes: st.riskStrikes,
+    riskPauseUntil: st.riskPauseUntil,
+    riskCode: st.riskCode,
     lastRunAt: st.lastRunAt,
     lastMsg: st.lastMsg,
     loginExpired: st.loginExpired,
-    rounds: st.roundLog.slice(-8).reverse(),
+    rounds: st.roundLog.slice(-STD_COIN_PUBLIC_ROUNDS).reverse(),
   }
 }
 
@@ -289,6 +327,7 @@ export function stdCoinDue(acc, nowMs = Date.now(), startMin = null) {
   const sm = sanitizeStartMin(startMin != null ? startMin : s.startMin)
   if (!stdCoinWindowAllowed(nowMs, sm)) return false
   if (Number(s.earnPauseUntil || 0) > nowMs) return false
+  if (Number(s.riskPauseUntil || 0) > nowMs) return false
   const todayCn = bjParts(nowMs).ymd
   if (s.date !== todayCn) return true
   const nextAt = Number(s.nextCheckAt) || 0
@@ -354,7 +393,8 @@ export function computeNextRunAt(state, startMin = STD_COIN_DEFAULT_START_MIN, n
   }
   if (opts.budgetHit) candidates.push(time + STD_COIN_MIN_CONT_GAP)
   if (!candidates.length) candidates.push(time + EVENT_RECHECK_FALLBACK_MS)
-  const earliest = Math.min(...candidates)
+  const riskUntil = Number(state.riskPauseUntil) || 0
+  const earliest = Math.max(Math.min(...candidates), riskUntil)
   return { allDoneToday: false, nextCheckAt: fitToWindow(earliest, sm, time) }
 }
 
@@ -374,7 +414,7 @@ function pushRound(state, at, label, delta, note, source = 'auto') {
     note: String(note || '').slice(0, 90),
     source: source === 'manual' ? 'manual' : 'auto',
   }
-  state.roundLog = [...prevLog, entry].slice(-30)
+  state.roundLog = [...prevLog, entry].slice(-STD_COIN_ROUND_LOG_MAX)
 }
 
 export async function stdCoinRequest(ctx, path, { params = {}, body } = {}) {
@@ -516,12 +556,33 @@ export async function runStdCoinStep({
 
   const notes = []
   const startEarned = Number(state.earnedToday || 0)
-  const earnDelta = (coins, label, note) => {
+  const earnDelta = (coins, label, note, cat = 'task') => {
     const c = Math.max(0, Number(coins) || 0)
     if (c <= 0) return
     state.earnedToday += c
+    if (cat === 'sign') state.earnStats.sign += c
+    else if (cat === 'chest') state.earnStats.chest += c
+    else if (cat === 'meal') state.earnStats.meal += c
+    else if (cat === 'task') state.earnStats.task += c
+    // 拿到真实金币说明未处于风控限制：清零分级冷静标记
+    state.riskStrikes = 0
+    state.riskPauseUntil = 0
+    state.riskCode = 0
     pushRound(state, ctx.now(), label, c, note || label, source)
   }
+  // 命中验证码/滑块类风控信号：登记连续次数并写分级冷静期；返回是否命中
+  const noteRiskControl = (errcode, errorText) => {
+    if (!isRiskControlSignal(errcode, errorText)) return false
+    const strikes = (Number(state.riskStrikes) || 0) + 1
+    state.riskStrikes = strikes
+    const backoffMs = STD_COIN_RISK_BACKOFF_MS[Math.min(strikes - 1, STD_COIN_RISK_BACKOFF_MS.length - 1)]
+    state.riskPauseUntil = ctx.now() + backoffMs
+    state.riskCode = Number(errcode) || 0
+    return true
+  }
+  // 命中风控后本批立即停止后续写提交（只读对账仍允许），冷静期内自动批次不再唤醒写任务
+  let riskStopWrites = false
+  const inRiskCooling = () => !manual && Number(state.riskPauseUntil || 0) > ctx.now()
 
   const fetchBal = async () => {
     try {
@@ -607,7 +668,7 @@ export async function runStdCoinStep({
             state.signonTried = true
             state.signon = coins
             state.signonNextAt = 0
-            earnDelta(coins, '普通版金币签到', `签到到账 +${coins} 金币`)
+            earnDelta(coins, '普通版金币签到', `签到到账 +${coins} 金币`, 'sign')
             notes.push(`签到 +${coins}`)
           } else {
             const msg = errText(raw) || `errcode ${errCode(raw)}`
@@ -615,9 +676,15 @@ export async function runStdCoinStep({
               state.signonTried = true
               notes.push('签到已确认（平台已受理或已签）')
             } else {
-              state.signonNextAt = ctx.now() + (isStdTempBusy(errCode(raw), msg) ? 20 : 30) * 60 * 1000
-              notes.push(`签到未完成（${msg}，退避后重试）`)
-              if (isGlobalRateLimit(errCode(raw), msg)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+              if (noteRiskControl(errCode(raw), msg)) {
+                state.signonNextAt = state.riskPauseUntil
+                riskStopWrites = true
+                notes.push(`签到疑似触发风控验证（${msg}），第 ${state.riskStrikes} 级保护至 ${fmtHm(state.riskPauseUntil)}`)
+              } else {
+                state.signonNextAt = ctx.now() + (isStdTempBusy(errCode(raw), msg) ? 20 : 30) * 60 * 1000
+                notes.push(`签到未完成（${msg}，退避后重试）`)
+                if (isGlobalRateLimit(errCode(raw), msg)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+              }
             }
           }
         }
@@ -640,6 +707,8 @@ export async function runStdCoinStep({
     let chestInfoChecked = false
     while (
       !stoppedByWindow &&
+      !riskStopWrites &&
+      !inRiskCooling() &&
       !state.chest.exhausted &&
       state.chest.count < state.chest.max &&
       left() > RESERVE_AFTER_CHEST &&
@@ -699,7 +768,7 @@ export async function runStdCoinStep({
             state.chest.exhausted = true
             state.chest.nextAt = 0
           }
-          earnDelta(r.coins, `宝箱 1105（第 ${state.chest.count} 次）`, `宝箱到账 +${r.coins}，今日宝箱第 ${state.chest.count} 次`)
+          earnDelta(r.coins, `宝箱 1105（第 ${state.chest.count} 次）`, `宝箱到账 +${r.coins}，今日宝箱第 ${state.chest.count} 次`, 'chest')
           notes.push(`宝箱 +${r.coins}`)
           const nextMs = awardTimeMs(r.nextAwardTime, ctx.now())
           if (!state.chest.exhausted && nextMs > ctx.now() + 15000) {
@@ -710,11 +779,17 @@ export async function runStdCoinStep({
           }
           state.chest.nextAt = ctx.now() // 无冷却：紧接下一个真实间隔后继续领
         } else {
-          // 未发币不判死：写 15 分钟单任务复检点，由下次只读列表对齐
           state.chest.due = false
-          state.chest.nextAt = ctx.now() + STD_COIN_RECHECK_MS
-          if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
-          notes.push(`宝箱暂未领（${r.error || r.errcode}），稍后复检`)
+          if (noteRiskControl(r.errcode, r.error)) {
+            state.chest.nextAt = state.riskPauseUntil
+            riskStopWrites = true
+            notes.push(`宝箱疑似风控验证，第 ${state.riskStrikes} 级保护至 ${fmtHm(state.riskPauseUntil)}`)
+          } else {
+            // 未发币不判死：写 15 分钟单任务复检点，由下次只读列表对齐
+            state.chest.nextAt = ctx.now() + STD_COIN_RECHECK_MS
+            if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+            notes.push(`宝箱暂未领（${r.error || r.errcode}），稍后复检`)
+          }
           await briefSleep(600)
           break
         }
@@ -728,7 +803,7 @@ export async function runStdCoinStep({
     }
 
     // 3) 餐补 1108：未满 4 餐才查；手动执行不受 meals.nextAt 软间隔限制
-    if (!state.meals.exhausted && state.meals.ids.length < MEAL_MAX && (manual || ctx.now() >= state.meals.nextAt) && left() >= 2 && !stoppedByWindow) {
+    if (!riskStopWrites && !inRiskCooling() && !state.meals.exhausted && state.meals.ids.length < MEAL_MAX && (manual || ctx.now() >= state.meals.nextAt) && left() >= 2 && !stoppedByWindow) {
       if (!stillAllowed()) stoppedByWindow = true
       else {
         const info = await stdCoinRequest(ctx, '/task/info', { params: { taskid: String(STD_COIN_MEAL_TASKID), source: '5' } })
@@ -750,14 +825,20 @@ export async function runStdCoinStep({
               const mName = target.name || `餐补 ${target.id}`
               if (r.ok && r.coins > 0) {
                 if (!state.meals.ids.includes(Number(target.id))) state.meals.ids.push(Number(target.id))
-                earnDelta(r.coins, `吃饭补贴 ${mName}`, `吃饭补贴「${mName}」到账 +${r.coins}（今日已领 ${state.meals.ids.length}/4 餐）`)
+                earnDelta(r.coins, `吃饭补贴 ${mName}`, `吃饭补贴「${mName}」到账 +${r.coins}（今日已领 ${state.meals.ids.length}/4 餐）`, 'meal')
                 notes.push(`餐补 +${r.coins}`)
                 if (state.meals.ids.length >= MEAL_MAX) state.meals.exhausted = true
               } else {
                 // 已发起过 submit 但失败：清 pending 防原地死磕，由 meals.nextAt（15 分钟）复检
-                state.meals.nextAt = ctx.now() + 15 * 60 * 1000
-                if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
-                notes.push(`餐补暂未领（${r.error || r.errcode}）`)
+                if (noteRiskControl(r.errcode, r.error)) {
+                  state.meals.nextAt = state.riskPauseUntil
+                  riskStopWrites = true
+                  notes.push(`餐补疑似风控验证，第 ${state.riskStrikes} 级保护至 ${fmtHm(state.riskPauseUntil)}`)
+                } else {
+                  state.meals.nextAt = ctx.now() + 15 * 60 * 1000
+                  if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+                  notes.push(`餐补暂未领（${r.error || r.errcode}）`)
+                }
               }
             } else if (target && left() < 1) {
               state.meals.lastOpenMealPending = true // 纯预算不足未提交，保留待下批优先处理
@@ -774,7 +855,7 @@ export async function runStdCoinStep({
     // 4) 抽奖 1107：只读 /lottery/info + 平台 done/max 确认未满才 exchange + submit
     const lotState = platTasks[1107]
     const lotRetryOk = manual || progressedIds.has(1107) || Number(state.taskRetryAt[1107] || 0) <= ctx.now()
-    if (!stoppedByWindow && lotState && lotState.done < lotState.max && lotRetryOk && left() >= 3 && Number(state.earnPauseUntil || 0) <= ctx.now()) {
+    if (!stoppedByWindow && !riskStopWrites && !inRiskCooling() && lotState && lotState.done < lotState.max && lotRetryOk && left() >= 3 && Number(state.earnPauseUntil || 0) <= ctx.now()) {
       let canDraw = true
       try {
         const li = await stdCoinRequest(ctx, '/lottery/info', { params: { source: '5' } })
@@ -795,16 +876,26 @@ export async function runStdCoinStep({
                 state.taskPlatDone[1107] = platTasks[1107].done
               }
               delete state.taskRetryAt[1107]
-              earnDelta(r.coins, '抽奖活动', `抽奖入账 +${r.coins} 金币`)
+              earnDelta(r.coins, '抽奖活动', `抽奖入账 +${r.coins} 金币`, 'task')
               notes.push(`抽奖 +${r.coins}`)
             } else {
-              state.taskRetryAt[1107] = ctx.now() + STD_COIN_RECHECK_MS
-              if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+              if (noteRiskControl(r.errcode, r.error)) {
+                state.taskRetryAt[1107] = state.riskPauseUntil
+                riskStopWrites = true
+              } else {
+                state.taskRetryAt[1107] = ctx.now() + STD_COIN_RECHECK_MS
+                if (isGlobalRateLimit(r.errcode, r.error)) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+              }
             }
           }
         } else {
-          state.taskRetryAt[1107] = ctx.now() + STD_COIN_RECHECK_MS
-          if (isGlobalRateLimit(errCode(ex), errText(ex))) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+          if (noteRiskControl(errCode(ex), errText(ex))) {
+            state.taskRetryAt[1107] = state.riskPauseUntil
+            riskStopWrites = true
+          } else {
+            state.taskRetryAt[1107] = ctx.now() + STD_COIN_RECHECK_MS
+            if (isGlobalRateLimit(errCode(ex), errText(ex))) state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+          }
         }
         await briefSleep(700)
       }
@@ -832,7 +923,8 @@ export async function runStdCoinStep({
       return priorityRank(a.id) - priorityRank(b.id)
     })
     for (const task of orderedTasks) {
-      if (stoppedByWindow || rateLimitedAll) break
+      if (stoppedByWindow || rateLimitedAll || riskStopWrites) break
+      if (inRiskCooling()) { budgetHit = false; break } // 自动批次在风控冷静期内只读对齐进度、不发写提交
       if (Number(state.earnPauseUntil || 0) > ctx.now()) { budgetHit = true; break }
       const taskid = task.id
       const pst = platTasks[taskid]
@@ -859,7 +951,7 @@ export async function runStdCoinStep({
         const name = STD_COIN_TASK_NAMES[taskid] || `任务 ${taskid}`
         if (r.ok && r.coins > 0) {
           state.taskCounts[taskid] = Number(state.taskCounts[taskid] || 0) + 1
-          earnDelta(r.coins, name, `${name} 入账 +${r.coins} 金币`)
+          earnDelta(r.coins, name, `${name} 入账 +${r.coins} 金币`, 'task')
           notes.push(`${name} +${r.coins}`)
           delete state.taskRetryAt[taskid]
           if (r.done > pst.done) pst.done = r.done
@@ -867,21 +959,27 @@ export async function runStdCoinStep({
           state.taskPlatDone[taskid] = pst.done
           if (r.max > pst.max) pst.max = r.max
         } else {
-          // 不凭猜测错误码判满：只写 15 分钟单任务软退避，不污染其它任务
-          state.taskRetryAt[taskid] = ctx.now() + STD_COIN_RECHECK_MS
-          if (isGlobalRateLimit(r.errcode, r.error)) {
-            state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
-            notes.push(`${name} 触发平台限频，全局限频冷却 10 分钟后恢复`)
-            rateLimitedAll = true
+          // 不凭猜测错误码判满：普通失败只写 15 分钟单任务软退避；风控验证走账号分级冷静期并停止本批后续写请求
+          if (noteRiskControl(r.errcode, r.error)) {
+            state.taskRetryAt[taskid] = state.riskPauseUntil
+            riskStopWrites = true
+            notes.push(`${name} 疑似风控验证，第 ${state.riskStrikes} 级保护至 ${fmtHm(state.riskPauseUntil)}，已暂停后续写提交`)
           } else {
-            notes.push(`${name} 暂未发币（${r.error || r.errcode}），15 分钟后复检该任务`)
+            state.taskRetryAt[taskid] = ctx.now() + STD_COIN_RECHECK_MS
+            if (isGlobalRateLimit(r.errcode, r.error)) {
+              state.earnPauseUntil = ctx.now() + 10 * 60 * 1000
+              notes.push(`${name} 触发平台限频，全局限频冷却 10 分钟后恢复`)
+              rateLimitedAll = true
+            } else {
+              notes.push(`${name} 暂未发币（${r.error || r.errcode}），15 分钟后复检该任务`)
+            }
           }
           break
         }
         await briefSleep(1200)
       }
       // 达到单批上限或预算耗尽但平台仍有剩余次数 -> 交由 computeNextRunAt 安排短间隔续跑
-      if (!stoppedByWindow && !rateLimitedAll && pst.done < effectiveMax && attempts >= maxAttemptsPerTask) budgetHit = true
+      if (!stoppedByWindow && !rateLimitedAll && !riskStopWrites && !inRiskCooling() && pst.done < effectiveMax && attempts >= maxAttemptsPerTask) budgetHit = true
     }
 
     // 6) 跨窗口刹车：23:10 静默或跨天后立即收尾，不再发任何上游请求（含收尾余额查询）
@@ -914,12 +1012,15 @@ export async function runStdCoinStep({
     state.lastRunAt = endNow
 
     const nextBjHm = fmtHm(state.nextCheckAt)
+    const inRiskCool = !sched.allDoneToday && Number(state.riskPauseUntil || 0) > endNow
     const tail = sched.allDoneToday
       ? `今日已全部领满，明日 ${nextBjHm} 继续`
-      : `下次 ${nextBjHm} 自动继续`
+      : inRiskCool
+        ? `疑似风控保护中，${fmtHm(state.riskPauseUntil)} 再试（第 ${state.riskStrikes} 级）`
+        : `下次 ${nextBjHm} 自动继续`
     notes.push(tail)
-    const briefNotes = notes.length > 4 ? [...notes.slice(0, 3), notes[notes.length - 1]] : notes
-    state.lastMsg = briefNotes.length ? briefNotes.join('；') : tail
+    const briefNotes = notes.length > 4 ? [...notes.slice(0, 2), notes[notes.length - 2], notes[notes.length - 1]] : notes
+    state.lastMsg = inRiskCool ? tail : (briefNotes.length ? briefNotes.join('；') : tail)
     return { state, calls, gained: Math.max(0, state.earnedToday - startEarned), message: state.lastMsg }
   } catch (e) {
     const msg = (e && e.message) || String(e)
